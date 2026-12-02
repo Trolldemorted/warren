@@ -973,6 +973,21 @@ let deferPaint = true;         // queued frames are not painted yet
 let pendingFrames = [];        // {seq, data}, arrival order
 let snapshotTimer = null;
 let lastWrittenSeq = 0;        // highest seq painted or covered by a snapshot
+// Highest seq fed through the streaming UTF-8 decoder. Every frame must
+// pass through the decoder once, in order, even when it is not painted
+// (covered by a snapshot, or a duplicate): a multi-byte character split
+// across a skipped frame and the next painted one otherwise decodes as a
+// stray U+FFFD.
+let lastDecodedSeq = 0;
+function decodeFrame(seq, data) {
+  if (seq <= lastDecodedSeq) return '';
+  lastDecodedSeq = seq;
+  return bytesToUtf8(data);
+}
+function skipFrame(seq, data) {
+  decodeFrame(seq, data);   // keep the decoder in step; output discarded
+  noteDuplicate();
+}
 let lastFreshMs = Date.now();  // last fresh frame painted / snapshot applied
 let dupCount = 0;              // duplicates seen since the last fresh frame
 let snapshotGen = 0;           // bumped per connection; stale seed callbacks bail
@@ -994,9 +1009,10 @@ function resetTerm() {
   term.write('\x1b[?2004h');
 }
 function paintFrame(seq, data) {
+  const text = decodeFrame(seq, data);
   if (seq <= lastWrittenSeq) return;
   lastWrittenSeq = seq;
-  term.write(bytesToUtf8(data));
+  term.write(text);
   if (!userScrolledAwayFromBottom) scrollXtermToBottom();
 }
 function queuePending(seq, data) {
@@ -1017,10 +1033,10 @@ function noteDuplicate() {
 }
 function writeBinaryFrame(seq, data) {
   if (awaitingSnapshot) return queuePending(seq, data);
-  if (seq <= lastWrittenSeq) return noteDuplicate();
+  if (seq <= lastWrittenSeq) return skipFrame(seq, data);
   dupCount = 0; lastFreshMs = Date.now();
   lastWrittenSeq = seq;
-  term.write(bytesToUtf8(data));
+  term.write(decodeFrame(seq, data));
   if (!userScrolledAwayFromBottom) scrollXtermToBottom();
   scheduleReveal();
 }
@@ -1086,6 +1102,7 @@ function historyRows(lines) {
 function seedFromSnapshot(env) {
   resetTerm();
   utf8Decoder = new TextDecoder('utf-8', { stream: true });
+  lastDecodedSeq = 0;   // the queued frames are decoded afresh, in order
   const history = historyRows(Array.isArray(env.scrollback_rows) ? env.scrollback_rows : []);
   if (history.length) {
     // Written from (0,0) of an empty buffer. The trailing rows-1 line
