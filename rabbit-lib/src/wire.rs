@@ -237,8 +237,8 @@ pub enum EnvelopeBody {
     /// (Phase B): late-join screen dump. Sent by rabbit in
     /// response to a [`SnapshotRequest`] from warren so a fresh browser pane
     /// can paint an authoritative terminal state instead of relying on the
-    /// SIGWINCH jiggle. `text.len() == rows`; each string is the VT's own
-    /// space-padded grid row.
+    /// SIGWINCH jiggle. `text` is the primary buffer's whole merged line
+    /// history (scrollback + screen); `physical_rows` is the active grid.
     ScreenSnapshot(ScreenSnapshotBody),
     /// (Phase B): warren asks rabbit for a snapshot of the
     /// given channel's VT. Used by `ws_browser` after the replay buffer
@@ -258,7 +258,7 @@ pub enum EnvelopeBody {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScreenSnapshotBody {
     pub chan: u8,
     pub cols: u16,
@@ -266,6 +266,9 @@ pub struct ScreenSnapshotBody {
     pub cursor_col: u16,
     pub cursor_row: u16,
     pub cursor_visible: bool,
+    /// Merged line history (avt `Buffer::text()`). No longer filled by
+    /// rabbit, which sends `scrollback_rows` + `physical_rows` instead.
+    #[serde(default)]
     pub text: Vec<String>,
     /// Per-visible-VT-row text, no `wrapped` merging. Populated from
     /// `vt.view().map(|l| l.text().into_owned()).collect()` so each row's
@@ -287,6 +290,19 @@ pub struct ScreenSnapshotBody {
     /// keeps v1 envelopes (which had no `after_seq`) deserializable.
     #[serde(default)]
     pub after_seq: u64,
+    /// Physical rows above the visible grid (primary-buffer scrollback),
+    /// oldest first, right-trimmed. One entry per VT row: a soft-wrapped
+    /// line spans several entries, which renders identically at the same
+    /// width. On the alternate screen: the primary buffer's merged lines.
+    pub scrollback_rows: Vec<String>,
+    /// The VT's active buffer is the alternate screen, so
+    /// `physical_rows` is the alt grid while `text` is the (possibly
+    /// empty) primary buffer.
+    pub alt_screen: bool,
+    /// Answer to a [`EnvelopeBody::SnapshotRequest`], as opposed to an
+    /// unsolicited repaint (e.g. after a `/context` scrape). Solicited
+    /// snapshots are delivered only to the socket that asked.
+    pub solicited: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -697,12 +713,9 @@ pub struct LogLine {
 
 #[cfg(test)]
 mod tests {
-    //! — serde roundtrip for `ScreenSnapshotBody::after_seq`. The
-    //! field is added with `#[serde(default)]` so v1 envelopes (which
-    //! had no `after_seq` key) still deserialize cleanly under a v2
-    //! struct during the rollout window. These tests pin that property
-    //! so a future "tighten the derive" refactor can't silently break
-    //! cross-version reads.
+    //! Wire-shape round trips. Note for `ScreenSnapshotBody`: rabbit and
+    //! warren are deployed in pairs, so its fields are not kept
+    //! backwards compatible.
 
     use super::*;
 
@@ -718,28 +731,26 @@ mod tests {
             text: vec!["".into()],
             physical_rows: vec!["".into()],
             after_seq: 42,
+            ..Default::default()
         };
         let v = serde_json::to_value(&body).expect("serialize");
         assert_eq!(v["after_seq"], 42);
     }
 
     #[test]
-    fn screen_snapshot_body_v1_json_without_after_seq_deserializes_to_zero() {
-        // A v1 producer never emitted `after_seq`; the v2 struct must
-        // tolerate its absence (otherwise a mixed-version rollout would
-        // fail to parse the older side's envelopes).
-        let v1_json = serde_json::json!({
-            "chan": 0x01,
-            "cols": 80,
-            "rows": 24,
-            "cursor_col": 0,
-            "cursor_row": 0,
-            "cursor_visible": true,
-            "text": [""],
-        });
-        let body: ScreenSnapshotBody = serde_json::from_value(v1_json)
-            .expect("v1 envelope must deserialize under a v2 struct");
-        assert_eq!(body.after_seq, 0);
+    fn screen_snapshot_new_fields_roundtrip() {
+        let b = ScreenSnapshotBody {
+            chan: 1,
+            rows: 3,
+            scrollback_rows: vec!["old".into()],
+            alt_screen: true,
+            solicited: true,
+            ..Default::default()
+        };
+        let back: ScreenSnapshotBody =
+            serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
+        assert_eq!(back.scrollback_rows, vec!["old".to_string()]);
+        assert!(back.alt_screen && back.solicited);
     }
 
     /// `physical_rows` is added with `#[serde(default)]` so v1 producers
@@ -757,6 +768,7 @@ mod tests {
             text: vec!["a".into(), "b".into(), "c".into()],
             physical_rows: vec!["a".into(), "b".into(), "c".into()],
             after_seq: 0,
+            ..Default::default()
         };
         let v = serde_json::to_value(&body).expect("serialize");
         assert!(v["physical_rows"].is_array());
@@ -769,29 +781,6 @@ mod tests {
             v["physical_rows"][0].as_str().unwrap(),
             "a",
             "first row content preserved"
-        );
-    }
-
-    /// A v1 envelope (no `physical_rows` key) must default the field to
-    /// an empty Vec on the v2 side so older rabbits still broadcast clean
-    /// envelopes during a mixed-version window.
-    #[test]
-    fn screen_snapshot_body_v1_json_without_physical_rows_deserializes_to_empty() {
-        let v1_json = serde_json::json!({
-            "chan": 0x01,
-            "cols": 80,
-            "rows": 24,
-            "cursor_col": 0,
-            "cursor_row": 0,
-            "cursor_visible": true,
-            "text": [""],
-        });
-        let body: ScreenSnapshotBody = serde_json::from_value(v1_json)
-            .expect("v1 envelope must deserialize under a v2 struct");
-        assert!(
-            body.physical_rows.is_empty(),
-            "v1 envelope defaults physical_rows to empty Vec, got {:?}",
-            body.physical_rows
         );
     }
 

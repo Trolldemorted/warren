@@ -41,6 +41,39 @@ pub struct ScreenSnapshot {
     /// would have absorbed into the previous entry is preserved here
     /// until a TUI explicitly clears it.
     pub physical_rows: Vec<String>,
+    /// Seq of the last PTY chunk fed into the VT (see
+    /// [`TermTracker::set_last_seq`]); every byte up to it is reflected.
+    pub after_seq: u64,
+    /// History above the visible grid, oldest first, right-trimmed. On the
+    /// primary screen these are physical rows (`lines()` minus `view()`).
+    /// On the alternate screen it is the whole primary buffer (merged
+    /// lines), because the alt grid has no scrollback of its own and the
+    /// primary screen is what the operator scrolls back to.
+    pub scrollback_rows: Vec<String>,
+    /// The alternate screen is active; `physical_rows` is the alt grid.
+    pub alt_screen: bool,
+}
+
+impl ScreenSnapshot {
+    /// Wire form.
+    pub fn into_body(self, chan: u8, solicited: bool) -> rabbit_lib::wire::ScreenSnapshotBody {
+        rabbit_lib::wire::ScreenSnapshotBody {
+            chan,
+            cols: self.cols,
+            rows: self.rows,
+            cursor_col: self.cursor_col,
+            cursor_row: self.cursor_row,
+            cursor_visible: self.cursor_visible,
+            // The merged history is not sent: the browser seeds history
+            // from `scrollback_rows`, and sending both doubled the payload.
+            text: Vec::new(),
+            physical_rows: self.physical_rows,
+            after_seq: self.after_seq,
+            scrollback_rows: self.scrollback_rows,
+            alt_screen: self.alt_screen,
+            solicited,
+        }
+    }
 }
 
 /// Passive VT observer over the PTY byte stream.
@@ -48,6 +81,9 @@ pub struct TermTracker {
     vt: Vt,
     /// Trailing bytes of an incomplete UTF-8 sequence carried to the next feed.
     pending: Vec<u8>,
+    /// Seq of the last chunk fed; set by the reader under the same lock as
+    /// the feed so a snapshot's `after_seq` is exact.
+    last_seq: u64,
 }
 
 impl TermTracker {
@@ -59,6 +95,7 @@ impl TermTracker {
         Self {
             vt,
             pending: Vec::new(),
+            last_seq: 0,
         }
     }
 
@@ -109,12 +146,50 @@ impl TermTracker {
         self.vt.resize(cols as usize, rows as usize);
     }
 
+    pub fn set_last_seq(&mut self, seq: u64) {
+        self.last_seq = seq;
+    }
+
+    #[allow(dead_code)] // used by tests and diagnostics
+    pub fn last_seq(&self) -> u64 {
+        self.last_seq
+    }
+
+    /// avt has no public accessor for the active buffer, but `dump()`
+    /// emits `ESC[?1047h` when the alt buffer is active (or has a saved
+    /// context) and a trailing `ESC[?1047l` only when the primary buffer
+    /// is active again. Cell text never contains ESC, so the markers are
+    /// unambiguous.
+    pub fn alt_screen_active(&self) -> bool {
+        let d = self.vt.dump();
+        d.contains("\x1b[?1047h") && !d.contains("\x1b[?1047l")
+    }
+
     /// Current screen + cursor as an owned snapshot for a late joiner.
-    #[allow(dead_code)] // consumed by the Phase B `ScreenSnapshot` wire path.
     pub fn snapshot(&self) -> ScreenSnapshot {
         let cursor = self.vt.cursor();
         let (cols, rows) = self.vt.size();
         let physical_rows: Vec<String> = self.vt.view().map(|line| line.text()).collect();
+        let alt_screen = self.alt_screen_active();
+        let mut scrollback_rows: Vec<String> = if alt_screen {
+            self.vt
+                .text()
+                .iter()
+                .map(|l| l.trim_end().to_owned())
+                .collect()
+        } else {
+            let total = self.vt.lines().count();
+            self.vt
+                .lines()
+                .take(total.saturating_sub(rows))
+                .map(|l| l.text().trim_end().to_owned())
+                .collect()
+        };
+        if alt_screen {
+            while scrollback_rows.last().is_some_and(|l| l.is_empty()) {
+                scrollback_rows.pop();
+            }
+        }
         ScreenSnapshot {
             cols: cols as u16,
             rows: rows as u16,
@@ -123,6 +198,9 @@ impl TermTracker {
             cursor_visible: cursor.visible,
             text: self.vt.text(),
             physical_rows,
+            after_seq: self.last_seq,
+            scrollback_rows,
+            alt_screen,
         }
     }
 }
@@ -130,6 +208,52 @@ impl TermTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrollback_rows_are_physical_and_exclude_the_view() {
+        let mut t = TermTracker::new(20, 3, 100);
+        for i in 0..10 {
+            t.feed(format!("l{i}\r\n").as_bytes());
+        }
+        let s = t.snapshot();
+        assert_eq!(s.scrollback_rows.len() + 3, t.vt.lines().count());
+        assert_eq!(s.scrollback_rows[0], "l0");
+        assert_eq!(s.physical_rows.len(), 3);
+        assert!(!s.alt_screen);
+    }
+
+    #[test]
+    fn soft_wrapped_line_is_kept_whole_across_rows() {
+        let mut t = TermTracker::new(10, 3, 100);
+        let long = "abcdefghijklmnopqrstuvwxy";
+        t.feed(long.as_bytes());
+        t.feed(b"\r\n\r\n\r\n\r\n\r\n");
+        let s = t.snapshot();
+        assert_eq!(s.scrollback_rows.concat(), long);
+    }
+
+    #[test]
+    fn alt_screen_flag_tracks_1049() {
+        let mut t = TermTracker::new(20, 3, 100);
+        t.feed(b"primary\r\n");
+        assert!(!t.snapshot().alt_screen);
+        t.feed(b"\x1b[?1049h\x1b[Hfull");
+        let s = t.snapshot();
+        assert!(s.alt_screen);
+        assert!(s.physical_rows[0].starts_with("full"));
+        assert!(!s.text.iter().any(|l| l.contains("full")));
+        assert_eq!(s.scrollback_rows, vec!["primary".to_string()]);
+        t.feed(b"\x1b[?1049l");
+        assert!(!t.snapshot().alt_screen);
+    }
+
+    #[test]
+    fn snapshot_reports_last_seq() {
+        let mut t = TermTracker::new(20, 3, 100);
+        t.set_last_seq(42);
+        assert_eq!(t.snapshot().after_seq, 42);
+        assert!(t.snapshot().into_body(1, true).solicited);
+    }
 
     #[test]
     fn plain_text_lands_on_the_grid() {

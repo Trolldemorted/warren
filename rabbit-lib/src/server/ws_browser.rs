@@ -2,7 +2,10 @@ use crate::server::handle::AgentHandle;
 use crate::server::registry::AgentRegistry;
 use crate::server::transport::TransportMsg;
 use crate::server::WsTransport;
-use crate::wire::{Envelope, EnvelopeBody, TermFrame, PROTOCOL_VERSION, TERM_CHAN_CLAUDE};
+use crate::wire::{
+    Envelope, EnvelopeBody, ScreenSnapshotBody, StateFrame, TermFrame, PROTOCOL_VERSION,
+    TERM_CHAN_CLAUDE,
+};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -68,6 +71,28 @@ pub async fn handle(
     let mut term_rx = handle.subscribe_term();
     let mut meta_rx = handle.subscribe_meta();
 
+    // Current state first, so a page that reconnects (phone wake-up,
+    // proxy idle close) leaves its "disconnected" badge right away
+    // instead of at the agent's next state transition.
+    {
+        let snap = handle.snapshot();
+        let env = Envelope {
+            v: PROTOCOL_VERSION,
+            seq: 0,
+            body: EnvelopeBody::State(StateFrame {
+                state: snap.state,
+                session_id: snap.session_id.clone(),
+                reason: None,
+                error_type: snap.error_type.clone(),
+            }),
+        };
+        if let Ok(s) = serde_json::to_string(&env) {
+            if sink.send(TransportMsg::Text(s)).await.is_err() {
+                return Ok(());
+            }
+        }
+    }
+
     for TermFrame { chan, seq, data } in handle.replay_term() {
         // replay re-emits each frame verbatim with the seq that
         // rabbit assigned it. The browser uses that seq to trim buffered
@@ -95,24 +120,12 @@ pub async fn handle(
     // was a heuristic to coerce claude into redrawing for late joiners; the
     // server-side VT snapshot is exact, so the jiggle is gone.
     //
-    // Every browser WS gets a snapshot, not just the first.
-    //
-    // It used to be first-connect-only because re-applying one on
-    // reconnect was destructive: the browser called `term.reset()` and
-    // trimmed `pendingFrames` to `keep=[]`, so in-progress typed bytes
-    // vanished ("command I just typed disappeared"). Both halves of
-    // that are gone — the apply is now in-place and non-destructive,
-    // and the browser additionally skips the grid repaint entirely when
-    // the operator typed within the settle window, leaving that row to
-    // claude's own echo. The `keep` flush and the stale-`after_seq`
-    // guard are unchanged, so live frames the snapshot does not cover
-    // are still replayed.
-    //
-    // Sending it every time is what makes a reload useful. The replay
-    // ring alone is bounded by chunk count (`TERM_RING_MAX_CHUNKS`),
-    // so its coverage shrinks as claude's repaint rate rises — each
-    // reload showed less than the last. The snapshot carries the VT's
-    // real line history, which does not have that property.
+    // Every browser WS gets a snapshot. The browser queues the replayed
+    // frames above without painting them, rebuilds the terminal from the
+    // snapshot (history + grid), then paints the queued frames newer than
+    // its `after_seq`. Rabbit answers from its async loop, so the reply
+    // arrives even while claude is idle. The ring alone is bounded by chunk
+    // count (`TERM_RING_MAX_CHUNKS`), so it cannot show history by itself.
     let snapshot_after = handle.clone();
     tokio::spawn(async move {
         if let Err(e) = snapshot_after.snapshot_request(TERM_CHAN_CLAUDE).await {
@@ -127,6 +140,12 @@ pub async fn handle(
     // timeout. The browser then sees `onclose`, reconnects with
     // exponential backoff, and the screen visibly flickers. Pinging
     // every 20s keeps the path active without flooding the wire.
+    // Solicited snapshots are broadcast on the shared meta channel, so
+    // every socket of this agent sees every page load's answer. Only a
+    // socket still waiting for its first one takes it; everyone else
+    // would repaint for no reason.
+    let mut awaiting_snapshot = true;
+
     let mut ping_interval = tokio::time::interval(BROWSER_WS_PING_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -163,6 +182,11 @@ pub async fn handle(
                     ev = meta_rx.recv() => {
                         match ev {
                             Ok(body) => {
+                                if let EnvelopeBody::ScreenSnapshot(b) = &body {
+                                    if !should_forward_snapshot(&mut awaiting_snapshot, b) {
+                                        continue;
+                                    }
+                                }
                                 let env = Envelope {
                                     v: PROTOCOL_VERSION,
                                     seq: 0,
@@ -319,8 +343,37 @@ async fn forward_browser_message(
     Ok(())
 }
 
+/// Delivery rule for screen snapshots on one browser socket: unsolicited
+/// ones (e.g. the restore after a `/context` scrape) go to everyone; a
+/// solicited one only to a socket that has not had its first snapshot.
+fn should_forward_snapshot(awaiting: &mut bool, body: &ScreenSnapshotBody) -> bool {
+    if !body.solicited {
+        return true;
+    }
+    std::mem::replace(awaiting, false)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn solicited_snapshot_goes_only_to_a_waiting_socket() {
+        use super::should_forward_snapshot;
+        use crate::wire::ScreenSnapshotBody;
+        let solicited = ScreenSnapshotBody {
+            solicited: true,
+            ..Default::default()
+        };
+        let unsolicited = ScreenSnapshotBody::default();
+        let mut awaiting = true;
+        assert!(should_forward_snapshot(&mut awaiting, &solicited));
+        assert!(!awaiting);
+        assert!(!should_forward_snapshot(&mut awaiting, &solicited));
+        assert!(should_forward_snapshot(&mut awaiting, &unsolicited));
+        let mut fresh = true;
+        assert!(should_forward_snapshot(&mut fresh, &unsolicited));
+        assert!(fresh, "an unsolicited repaint does not satisfy the wait");
+    }
+
     use super::*;
     use crate::wire::{Envelope, Key, SendKey};
 

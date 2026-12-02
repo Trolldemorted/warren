@@ -75,6 +75,12 @@ pub async fn run(config: Config) -> Result<()> {
     // re-set the HWM and let stale bytes overpaint the snapshot's
     // truncated tail.
     let replay_buf: Arc<Mutex<VecDeque<TermFrame>>> = Arc::new(Mutex::new(VecDeque::new()));
+    // One seq counter for the claude channel for the whole rabbit
+    // process, shared by every claude spawn. Seeded from the wall clock
+    // so seqs also keep increasing across rabbit restarts: the replay
+    // rings (here and in warren) outlive a claude respawn, and the
+    // browser orders and dedupes frames by seq.
+    let claude_seq = Arc::new(std::sync::atomic::AtomicU64::new(claude_seq_base() + 1));
     let snap_buf = replay_buf.clone();
     let replay_snap: ReplaySnapFn = Arc::new(move || {
         let buf = snap_buf.lock();
@@ -253,6 +259,7 @@ pub async fn run(config: Config) -> Result<()> {
                     let t = *last_tui.lock();
                     t
                 },
+                claude_seq.clone(),
             ) {
                 Ok(sess) => {
                     let OutcomeChannels {
@@ -651,12 +658,43 @@ pub async fn run(config: Config) -> Result<()> {
                                     // future-work item (would need to mirror the VT
                                     // for the optional `bash` PTY).
                                     if chan == &TERM_CHAN_CLAUDE {
-                                        if let Some(tx) = &active_link_tx {
-                                            let _ = tx
-                                                .send(PtyCmd::Snapshot {
+                                        // Answered right here from the shared
+                                        // VT, never via the blocking reader:
+                                        // that thread sits in `read()` while
+                                        // claude is idle, which stranded the
+                                        // request until claude printed again.
+                                        let body = match active.as_ref() {
+                                            Some(sess) => sess
+                                                .vt
+                                                .lock()
+                                                .snapshot()
+                                                .into_body(TERM_CHAN_CLAUDE, true),
+                                            None => {
+                                                // No claude process: answer
+                                                // anyway so the page stops
+                                                // waiting and shows the replay.
+                                                let t = *last_tui.lock();
+                                                ScreenSnapshotBody {
                                                     chan: TERM_CHAN_CLAUDE,
-                                                })
-                                                .await;
+                                                    cols: t.cols,
+                                                    rows: t.rows,
+                                                    cursor_visible: true,
+                                                    after_seq: claude_seq
+                                                        .load(Ordering::Relaxed)
+                                                        .saturating_sub(1),
+                                                    solicited: true,
+                                                    ..Default::default()
+                                                }
+                                            }
+                                        };
+                                        // Frames still queued behind this
+                                        // snapshot carry seq <= after_seq; the
+                                        // browser drops them by seq. Never
+                                        // block the main loop on a full queue.
+                                        if let Err(e) = cmd_tx.try_send(LinkCmd::SendEphemeral(
+                                            Box::new(EnvelopeBody::ScreenSnapshot(body)),
+                                        )) {
+                                            log::warn!("snapshot reply dropped: {e}");
                                         }
                                     } else {
                                         log::debug!(
@@ -1005,13 +1043,6 @@ pub enum PtyCmd {
         cols: u16,
         rows: u16,
     },
-    /// (Phase B): late-join screen dump. The blocking PTY
-    /// thread owns the [`TermTracker`], so the snapshot has to be computed
-    /// here (single-threaded access to `vt`) and shipped back to warren
-    /// through the meta channel via `LinkCmd::SendMeta`.
-    Snapshot {
-        chan: u8,
-    },
     Terminate,
     GracefulShutdown,
 }
@@ -1039,11 +1070,6 @@ pub enum PtyEvt {
     /// inside the FIFO actor.
     WriteBack(Vec<u8>),
     Exited(PtyExitStatus),
-    /// (Phase B): a structured meta envelope generated inside
-    /// the blocking PTY thread (currently only `ScreenSnapshot`). The driver
-    /// loop forwards these to warren via `LinkCmd::SendMeta` so they ride
-    /// the same seq/ack channel as everything else.
-    Meta(Box<EnvelopeBody>),
 }
 
 #[derive(Debug)]
@@ -1102,6 +1128,17 @@ struct SpawnResult {
     next_seq: Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// Base for the claude-channel seq counter: microsecond-ish wall clock
+/// (`unix_millis * 1000`, ~1.8e15 today), below JS's 2^53 until ~2255,
+/// so the browser can compare seqs as plain numbers.
+fn claude_seq_base() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+        .saturating_mul(1000)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_run_one(
     config: &Config,
@@ -1114,6 +1151,7 @@ fn spawn_run_one(
     cmd_tx: mpsc::Sender<LinkCmd>,
     shutdown: Arc<AtomicBool>,
     initial_tui: TermSize,
+    next_seq: Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<SpawnResult> {
     let (pty_tx, mut pty_rx) = mpsc::channel::<PtyCmd>(128);
     let (pty_evt_tx, pty_evt_rx) = mpsc::channel::<PtyEvt>(128);
@@ -1155,14 +1193,14 @@ fn spawn_run_one(
     let vt_arc: Arc<parking_lot::Mutex<crate::vt::TermTracker>> = Arc::new(
         parking_lot::Mutex::new(crate::vt::TermTracker::new(cols, rows, 5_000)),
     );
-    // shared "next seq to assign" counter,
-    // updated by the blocking PTY reader thread under its own mutex
-    // and read by other tasks (PtyCmd::Snapshot, run_context_scrape)
-    // to set `after_seq` on `ScreenSnapshot` envelopes. Starts at 1
-    // (0 is reserved for "no bytes fed"). Single producer → Relaxed
-    // ordering is fine; we only need a consistent read-after-write.
-    let next_seq: Arc<std::sync::atomic::AtomicU64> =
-        Arc::new(std::sync::atomic::AtomicU64::new(1));
+    // `next_seq` is the process-wide "next seq to assign" counter (see
+    // `claude_seq` in `run`). The reader assigns it under the `vt` lock
+    // together with the feed, so `TermTracker::last_seq` (and hence a
+    // snapshot's `after_seq`) is exact. A fresh VT covers every frame
+    // of the previous process: nothing of it is on this grid.
+    vt_arc
+        .lock()
+        .set_last_seq(next_seq.load(Ordering::Relaxed).saturating_sub(1));
     // take the writer ONCE here,
     // hand it to the dedicated tokio actor task, and let every
     // other site (outer loop, blocking thread via WriteBack
@@ -1211,18 +1249,6 @@ fn spawn_run_one(
         // `vt` is shared with the writer actor's resize callback via the
         // `Arc<Mutex<TermTracker>>` taken in the outer scope.
         let mut trust_watcher = auto_trust.then(|| crate::trust::TrustWatcher::new(3));
-        // — single-producer seq
-        // counter for the bytes this blocking thread feeds out of
-        // claude's PTY. Stored in the shared `next_seq` atomic so
-        // sibling tasks (PtyCmd::Snapshot, run_context_scrape) can
-        // read the current watermark for their `after_seq` fields.
-        // The `PtyEvt::Read` ESC placeholder during shutdown uses seq=0
-        // intentionally (it's a meta signal, not bytes-fed). We bump
-        // it before assignment to the placeholder so the next real
-        // read still gets a fresh value, but for the synthetic ESC
-        // payload we use seq=0 to mean "synthetic, no live bytes
-        // covered."
-        let mut bytes_read_since_spawn = false;
         loop {
             if shutdown_for_blocking.load(Ordering::SeqCst) {
                 graceful_pending = true;
@@ -1292,39 +1318,6 @@ fn spawn_run_one(
                             log::warn!("repaint jiggle failed: {e:?}");
                         }
                     }
-                    PtyCmd::Snapshot { chan } => {
-                        let snap = vt_arc.lock().snapshot();
-                        // populate `after_seq` from the running
-                        // counter. `0` means "we have never fed a byte on
-                        // this channel — don't discard anything." Otherwise
-                        // the snapshot reports the most-recently-assigned
-                        // seq (the highest seq a buffered live frame could
-                        // already carry).
-                        let after_seq = if bytes_read_since_spawn {
-                            next_seq.load(Ordering::Relaxed).wrapping_sub(1)
-                        } else {
-                            0
-                        };
-                        let body = ScreenSnapshotBody {
-                            chan,
-                            cols: snap.cols,
-                            rows: snap.rows,
-                            cursor_col: snap.cursor_col,
-                            cursor_row: snap.cursor_row,
-                            cursor_visible: snap.cursor_visible,
-                            text: snap.text,
-                            physical_rows: snap.physical_rows,
-                            after_seq,
-                        };
-                        if pty_evt_tx
-                            .blocking_send(PtyEvt::Meta(Box::new(EnvelopeBody::ScreenSnapshot(
-                                body,
-                            ))))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
                     PtyCmd::Terminate => {
                         let _ = pty_arc.lock().terminate();
                     }
@@ -1384,7 +1377,16 @@ fn spawn_run_one(
                     if let Some(path) = debug_pty_path() {
                         debug_pty_append(&path, &io_buf[..n]);
                     }
-                    vt_arc.lock().feed(&io_buf[..n]);
+                    // Feed and seq assignment form one critical section, so
+                    // a snapshot taken from another task never covers a
+                    // chunk without also reporting its seq (or vice versa).
+                    let seq = {
+                        let mut vt = vt_arc.lock();
+                        vt.feed(&io_buf[..n]);
+                        let s = next_seq.fetch_add(1, Ordering::Relaxed);
+                        vt.set_last_seq(s);
+                        s
+                    };
                     if let Some(tw) = trust_watcher.as_mut() {
                         if let Some(resp) = tw.observe(&io_buf[..n]) {
                             log::info!("trust dialog detected; auto-accepting with Enter");
@@ -1402,13 +1404,6 @@ fn spawn_run_one(
                             }
                         }
                     }
-                    // assign the next seq to this read, then bump.
-                    // The blocking thread is the single producer, so no
-                    // CAS / Ordering is required for correctness. Stored
-                    // in the shared atomic so PtyCmd::Snapshot and
-                    // run_context_scrape can read it for their `after_seq`.
-                    let seq = next_seq.fetch_add(1, Ordering::Relaxed);
-                    bytes_read_since_spawn = true;
                     let frame = TermFrame {
                         chan: TERM_CHAN_CLAUDE,
                         seq,
@@ -1528,14 +1523,6 @@ fn spawn_run_one(
                                                 data,
                                             })
                                             .await;
-                                    }
-                                    Some(PtyEvt::Meta(body)) => {
-                                        crate::dispatch::send_or_warn(
-                                            "LinkCmd::SendMeta(PtyEvt::Meta)",
-                                            &cmd_tx_driver,
-                                            LinkCmd::SendMeta(body),
-                                        )
-                                        .await;
                                     }
                                     Some(PtyEvt::WriteBack(data)) => {
             // bytes
@@ -2071,7 +2058,7 @@ async fn run_context_scrape(
     writer: crate::pty_writer::WriterHandle,
     term_bcast_tx: broadcast::Sender<TermFrame>,
     vt: Arc<parking_lot::Mutex<crate::vt::TermTracker>>,
-    next_seq: Arc<std::sync::atomic::AtomicU64>,
+    _next_seq: Arc<std::sync::atomic::AtomicU64>,
     cmd_tx: mpsc::Sender<LinkCmd>,
 ) -> (ContextSnapshot, bool) {
     use crate::pty_writer::SequenceOutcome;
@@ -2100,8 +2087,6 @@ async fn run_context_scrape(
     // consumer, but capturing the screen mid-unrender would still
     // bleed modal residue into the restore grid.
     const RESTORE_SETTLE: Duration = Duration::from_millis(200);
-
-    let pre_modal = vt.lock().snapshot();
 
     // subscribe to the PTY broadcast **before**
     // sending the slash. A fresh `broadcast::Receiver` only sees
@@ -2188,25 +2173,15 @@ async fn run_context_scrape(
     // slash-echo + modal-paint + dismiss-unrender frame
     // range over the freshly reset xterm, recreating the
     // glitch the screenshot showed.
-    let restore = pre_modal;
-    let after_seq = next_seq
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .wrapping_sub(1);
-    let body = ScreenSnapshotBody {
-        chan: TERM_CHAN_CLAUDE,
-        cols: restore.cols,
-        rows: restore.rows,
-        cursor_col: restore.cursor_col,
-        cursor_row: restore.cursor_row,
-        cursor_visible: restore.cursor_visible,
-        text: restore.text,
-        physical_rows: restore.physical_rows,
-        after_seq,
-    };
+    // A fresh capture: grid and `after_seq` are taken under the same
+    // lock, so they describe the same moment. (This used to pair the
+    // pre-modal grid with the post-scrape seq, which painted over
+    // whatever claude printed or the operator typed during the scrape.)
+    let body = vt.lock().snapshot().into_body(TERM_CHAN_CLAUDE, false);
     if let Err(e) = cmd_tx
-        .send(LinkCmd::SendMeta(Box::new(EnvelopeBody::ScreenSnapshot(
-            body,
-        ))))
+        .send(LinkCmd::SendEphemeral(Box::new(
+            EnvelopeBody::ScreenSnapshot(body),
+        )))
         .await
     {
         log::warn!("context_check: failed to publish restore snapshot: {e:?}");
@@ -3419,7 +3394,7 @@ mod tests {
 
     // -----------------------------------------------------------------
     // — tests for the per-channel
-    // seq counter, the `bytes_read_since_spawn` watermark used to
+    // seq counter, the `TermTracker::last_seq` watermark used to
     // compute `ScreenSnapshotBody::after_seq`, and the wire-shape rule
     // the driver task maintains when it forwards `PtyEvt::Read →
     // LinkCmd::SendBinary`. The integration tests in
@@ -3447,39 +3422,39 @@ mod tests {
         assert_eq!((s1, s2, s3, s4), (1, 2, 3, 4));
     }
 
-    /// Pure-formula pin: when no bytes have ever been read on the
-    /// channel, `ScreenSnapshotBody::after_seq` MUST be `0` (the
-    /// semantic sentinel the browser reads as "we have no data; do not
-    /// discard anything"). When at least one byte has been read, the
-    /// value is `next_seq - 1` (the highest seq already assigned). Both
-    /// branches belong in one test so a future simplification can't
-    /// get one right and the other wrong.
+    /// The reader's critical section (feed, take seq, record it) keeps
+    /// `TermTracker::last_seq` equal to the newest assigned seq, so a
+    /// snapshot's `after_seq` names exactly the frames on its grid. A VT
+    /// for a respawned claude starts at the shared counter's watermark.
     #[test]
-    fn after_seq_zero_when_no_reads_yet_else_last_assigned() {
-        // Mirror the exact ternary used in spawn_run_one's snapshot
-        // arm so this test stays in lockstep with the production site.
-        let after_seq_no_reads = |next_seq: u64, bytes_read: bool| {
-            if bytes_read {
-                next_seq.wrapping_sub(1)
-            } else {
-                0
-            }
-        };
+    fn feed_and_seq_share_one_critical_section() {
+        use std::sync::atomic::AtomicU64;
+        let next_seq = AtomicU64::new(1000);
+        let vt = parking_lot::Mutex::new(crate::vt::TermTracker::new(20, 3, 100));
+        vt.lock()
+            .set_last_seq(next_seq.load(Ordering::Relaxed).saturating_sub(1));
         assert_eq!(
-            after_seq_no_reads(1, false),
-            0,
-            "no bytes fed → after_seq must be 0"
+            vt.lock().snapshot().after_seq,
+            999,
+            "fresh VT covers older frames"
         );
-        assert_eq!(
-            after_seq_no_reads(1, true),
-            0,
-            "bytes fed but next_seq hasn't bumped yet → after_seq = 1 - 1 = 0"
-        );
-        assert_eq!(
-            after_seq_no_reads(7, true),
-            6,
-            "six reads assigned → after_seq = next_seq - 1"
-        );
+        for chunk in [&b"a"[..], &b"b"[..]] {
+            let mut g = vt.lock();
+            g.feed(chunk);
+            let s = next_seq.fetch_add(1, Ordering::Relaxed);
+            g.set_last_seq(s);
+        }
+        let snap = vt.lock().snapshot();
+        assert_eq!(snap.after_seq, 1001);
+        assert_eq!(next_seq.load(Ordering::Relaxed), 1002);
+        assert!(snap.physical_rows[0].starts_with("ab"));
+    }
+
+    #[test]
+    fn claude_seq_base_is_large_and_js_safe() {
+        let b = claude_seq_base();
+        assert!(b > 1_000_000_000_000_000, "wall-clock seeded");
+        assert!(b < (1u64 << 53), "must stay exact as a JS number");
     }
 
     /// End-to-end pin of the read-arm seq counter against a real
@@ -3580,7 +3555,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn snapshot_after_seq_reflects_last_fed_on_real_pty() {
         use crate::pty::Pty;
-        use rabbit_lib::wire::ScreenSnapshotBody;
         use std::io::{Read, Write};
         use std::sync::mpsc as std_mpsc;
 
@@ -3590,15 +3564,24 @@ mod tests {
 
         let (evt_tx, evt_rx) = std_mpsc::channel::<PtyEvt>();
         let evt_tx_t = evt_tx.clone();
+        let vt = Arc::new(parking_lot::Mutex::new(crate::vt::TermTracker::new(
+            80, 24, 100,
+        )));
+        let vt_reader = vt.clone();
         let reader_join = std::thread::spawn(move || {
             let mut buf = [0u8; 64];
-            let mut next_seq: u64 = 1;
+            let next_seq = std::sync::atomic::AtomicU64::new(1);
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let seq = next_seq;
-                        next_seq = next_seq.wrapping_add(1);
+                        let seq = {
+                            let mut g = vt_reader.lock();
+                            g.feed(&buf[..n]);
+                            let s = next_seq.fetch_add(1, Ordering::Relaxed);
+                            g.set_last_seq(s);
+                            s
+                        };
                         let _ = evt_tx_t.send(PtyEvt::Read {
                             chan: TERM_CHAN_CLAUDE,
                             seq,
@@ -3627,22 +3610,8 @@ mod tests {
 
         let hwm = seqs.last().copied().unwrap_or(0);
 
-        // Compose a ScreenSnapshotBody using the production formula
-        // (`bytes_read ? next_seq - 1 : 0`). Locally the highest seq
-        // captured above IS the HWM the snapshot would advertise.
         let bytes_read = !seqs.is_empty();
-        let after_seq = if bytes_read { hwm } else { 0 };
-        let body = ScreenSnapshotBody {
-            chan: TERM_CHAN_CLAUDE,
-            cols: 80,
-            rows: 24,
-            cursor_col: 0,
-            cursor_row: 0,
-            cursor_visible: true,
-            text: vec!["".into()],
-            physical_rows: vec!["".into()],
-            after_seq,
-        };
+        let body = vt.lock().snapshot().into_body(TERM_CHAN_CLAUDE, true);
 
         drop(writer);
         if pty.alive() {
@@ -3662,29 +3631,6 @@ mod tests {
         assert_eq!(
             body.after_seq, hwm,
             "after_seq must equal the highest seq assigned (snapshot HWM)"
-        );
-    }
-
-    /// Pin: before the blocking thread ever completes a `read()` with
-    /// `n > 0`, the `bytes_read_since_spawn` flag stays `false` and the
-    /// snapshot arm must produce `after_seq = 0`. We exercise this
-    /// without a real PTY by driving the counter state directly.
-    #[test]
-    fn snapshot_before_any_read_carries_after_seq_zero() {
-        // Counter starts at 1 unconditionally; the boolean is what the
-        // snapshot arm checks. A fresh blocking thread that hasn't yet
-        // had a successful `read()` must report after_seq = 0 regardless
-        // of where `next_seq` happens to sit.
-        let next_seq_after_zero_reads: u64 = 1;
-        let bytes_read_since_spawn = false;
-        let after_seq = if bytes_read_since_spawn {
-            next_seq_after_zero_reads.wrapping_sub(1)
-        } else {
-            0
-        };
-        assert_eq!(
-            after_seq, 0,
-            "first-ever snapshot before any read must carry after_seq = 0"
         );
     }
 

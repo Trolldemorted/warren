@@ -96,8 +96,8 @@ fn spawn_link(port: u16) -> (mpsc::Sender<LinkCmd>, mpsc::Receiver<LinkEvent>) {
 }
 
 /// `SnapshotRequest { chan }` from the fake warren side must reach rabbit's
-/// inbound handler — the supervisor converts it into a `PtyCmd::Snapshot`,
-/// and the blocking PTY thread reads `vt.snapshot()`. The link doesn't
+/// inbound handler — the supervisor answers it from the shared VT
+/// (`vt.snapshot()`) in its async loop. The link doesn't
 /// generate the response itself; what it does is forward the request out the
 /// other side as `LinkEvent::Text(env)`. This test pins that contract so a
 /// future refactor that drops the envelope or renames the field would fail
@@ -181,6 +181,7 @@ async fn screen_snapshot_serializes_with_all_fields_and_correct_tag() {
         // accidentally imply a future seq-counter wiring that hasn't
         // been added yet.
         after_seq: 0,
+        ..Default::default()
     };
     cmd_tx
         .send(LinkCmd::SendMeta(Box::new(EnvelopeBody::ScreenSnapshot(
@@ -249,6 +250,7 @@ async fn envelope_tags_are_snake_case_to_match_warren_derive() {
             text: vec!["ok".into()],
             physical_rows: vec!["ok".into()],
             after_seq: 0,
+            ..Default::default()
         }),
     };
     let snap_json = serde_json::to_value(&snap_env).unwrap();
@@ -282,6 +284,7 @@ async fn screen_snapshot_body_after_seq_field_roundtrips_through_wire() {
         // The interesting value: a non-zero HWM. The wire must carry
         // it through verbatim.
         after_seq: 1024,
+        ..Default::default()
     };
     cmd_tx
         .send(LinkCmd::SendMeta(Box::new(EnvelopeBody::ScreenSnapshot(

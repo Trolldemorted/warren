@@ -199,18 +199,35 @@ fn copy_buttons_fall_back_when_the_clipboard_api_is_blocked() {
     );
 }
 
-/// The snapshot apply must never cost the operator a keystroke.
+/// Extract a JS function's text from `function <name>(` up to the next
+/// top-level `function ` declaration (good enough for these pins).
+fn js_function<'a>(body: &'a str, name: &str) -> &'a str {
+    let start = body
+        .find(&format!("function {name}("))
+        .unwrap_or_else(|| panic!("agent_claude.html has no `function {name}(`"));
+    let end = body[start + 9..]
+        .find("\nfunction ")
+        .map(|i| start + 9 + i)
+        .unwrap_or(body.len());
+    &body[start..end]
+}
+
+fn strip_line_comments(s: &str) -> String {
+    s.lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A later snapshot must never cost the operator a keystroke.
 ///
 /// A `ScreenSnapshot` captures PTY state at a point in time, so its input
 /// row does not contain keystrokes still in flight. Repainting that row
-/// over a prompt the operator is composing makes their text disappear —
-/// the "command I just typed disappeared" bug that kept the server from
-/// sending snapshots on reconnect.
-///
-/// The two halves of the apply have different risk and are gated
-/// separately: the scrollback is written ABOVE the visible area and can
-/// never touch the input line, so it is unconditional; only the grid
-/// repaint is deferred, and only while the operator is actively typing.
+/// over a prompt the operator is composing makes their text disappear.
+/// The first snapshot of a connection always applies (it rebuilds the
+/// terminal, and queued frames after `after_seq` are replayed on top);
+/// only the in-place repaint of later snapshots waits out the typing
+/// settle window.
 #[test]
 fn snapshot_repaint_is_deferred_while_the_operator_is_typing() {
     let body = read_template("agent_claude.html");
@@ -221,66 +238,43 @@ fn snapshot_repaint_is_deferred_while_the_operator_is_typing() {
         .find("function connectWs()")
         .map(|i| start + i)
         .unwrap_or(body.len());
-    let arm: String = body[start..end]
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let arm = strip_line_comments(&body[start..end]);
 
+    let first = arm
+        .find("awaitingSnapshot")
+        .expect("first-snapshot path missing");
+    let gate = arm.find("TYPING_SETTLE_MS").expect("no typing gate");
+    let paint = arm
+        .rfind("paintGrid(env)")
+        .expect("in-place repaint missing");
+    assert!(arm.contains("lastInputAtMs"));
     assert!(
-        arm.contains("lastInputAtMs") && arm.contains("TYPING_SETTLE_MS"),
-        "the snapshot apply must consider when the operator last sent input"
+        first < gate,
+        "the first snapshot must be handled before the typing gate, or a \
+         reload while typing would never seed the terminal"
     );
-    // History is seeded unconditionally — it scrolls above the visible
-    // area, so it cannot clobber the input line. If this ends up behind
-    // the typing gate, a reload during typing would lose history too.
-    let hist = arm.find("historySeeded").expect("no history seeding");
-    let gate = arm
-        .find("TYPING_SETTLE_MS) < ")
-        .or_else(|| arm.find("TYPING_SETTLE_MS"))
-        .expect("no typing gate");
     assert!(
-        hist < gate,
-        "scrollback seeding must happen before the typing gate — it writes \
-         above the visible area and is always safe"
+        gate < paint,
+        "the in-place repaint must sit behind the typing gate"
     );
     // Both input paths must report, or the gate never trips on mobile.
-    let body_code: String = body
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let body_code = strip_line_comments(&body);
     assert_eq!(
         body_code.matches("markInputSent();").count(),
         2,
         "both the term.onData path and the on-screen keypad must mark input"
     );
-    // Deferring must not skip the live-frame flush: those frames are not
-    // covered by the snapshot and dropping them loses real output.
-    let flush = arm
-        .find("for (const f of keep)")
-        .expect("keep-frame flush missing");
-    assert!(
-        !arm[..flush].contains("break;") || flush > gate,
-        "the deferral must not break out of the switch before flushing \
-         `keep` frames and pinning the scroll position"
-    );
 }
 
-/// The snapshot apply must not wipe the buffer.
+/// Only the first snapshot of a connection rebuilds the terminal.
 ///
-/// `Terminal.reset()` is a full RIS: it clears the scrollback as well as
-/// the screen. The server flushes the replay ring before requesting a
-/// `ScreenSnapshot`, so by the time the snapshot lands the canvas holds
-/// this session's output *and its scrollback*. Resetting left the buffer
-/// exactly `rows` tall, so `scrollHeight == clientHeight` and the pane
-/// had no scroll range — a fresh navigation could not scroll up at all.
-///
-/// The apply repaints row-by-row with absolute addressing plus `\x1b[2K`
-/// (erase line) instead, which corrects the visible grid while leaving
-/// everything above row 1 intact.
+/// The first snapshot resets xterm and seeds it from rabbit's VT:
+/// scrollback rows first (whole, never truncated), pushed off-screen,
+/// then the grid repainted row by row. Later snapshots (the restore after
+/// a `/context` scrape) repaint in place and must never reset, because a
+/// reset also wipes the scrollback.
 #[test]
-fn screen_snapshot_apply_preserves_scrollback() {
+fn only_the_first_snapshot_of_a_connection_resets() {
     let body = read_template("agent_claude.html");
     let start = body
         .find("case 'screen_snapshot':")
@@ -289,30 +283,112 @@ fn screen_snapshot_apply_preserves_scrollback() {
         .find("function connectWs()")
         .map(|i| start + i)
         .unwrap_or(body.len());
-    // Strip comments: several notes in this file mention the reset this
-    // arm used to do, and a prose mention is not a call.
-    let arm = body[start..end]
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let arm = strip_line_comments(&body[start..end]);
+    assert!(
+        !arm.contains("term.reset()") && !arm.contains("resetTerm()"),
+        "the screen_snapshot arm itself must not reset; only seedFromSnapshot does"
+    );
 
+    let seed = strip_line_comments(js_function(&body, "seedFromSnapshot"));
+    let reset = seed
+        .find("resetTerm()")
+        .expect("seedFromSnapshot must reset first");
+    let hist = seed
+        .find("scrollback_rows")
+        .expect("seedFromSnapshot must seed history");
     assert!(
-        !arm.contains("term.reset()"),
-        "the screen_snapshot arm must not call term.reset() — it wipes the \
-         scrollback the replay buffer just rebuilt, leaving the pane with no \
-         scroll range at all"
+        reset < hist,
+        "reset before writing history, or history is wiped"
     );
     assert!(
-        arm.contains("\\x1b[2K"),
-        "snapshot rows must be erased before repaint (\\x1b[2K), otherwise a \
-         blank snapshot row leaves the replayed cell in place"
+        seed.contains("'\\n'.repeat("),
+        "history must be pushed off-screen"
     );
-    // Guard: warn when the snapshot lands on an already-populated canvas.
     assert!(
-        arm.contains("lastWrittenSeq > 0") && arm.contains("console.warn"),
-        "the snapshot apply must warn when it repaints over frames that were \
-         already written, so an unexpected screen repaint is correlatable"
+        !seed.contains("maxCols") && !seed.contains(".slice(0, "),
+        "history rows must not be truncated"
+    );
+    let grid = js_function(&body, "paintGrid");
+    assert!(
+        grid.contains("\\x1b[2K"),
+        "snapshot rows must be erased before repaint (\\x1b[2K)"
+    );
+}
+
+/// Frames are queued (not painted) until the connection's first snapshot,
+/// then deduplicated by seq. Painting a replay that starts in the middle
+/// of claude's cursor-addressed redraws is what produced a screen showing
+/// only the last line.
+#[test]
+fn binary_frames_are_queued_until_the_first_snapshot_and_deduped_after() {
+    let body = read_template("agent_claude.html");
+    let write = js_function(&body, "writeBinaryFrame");
+    assert!(write.contains("if (awaitingSnapshot) return queuePending(seq, data);"));
+    assert!(write.contains("seq <= lastWrittenSeq"));
+    assert!(body.contains("SNAPSHOT_WAIT_MS"), "fallback timer missing");
+    let open = body.find("ws.onopen = () => {").expect("ws.onopen missing");
+    assert!(
+        body[open..open + 400].contains("armSnapshotWait()"),
+        "every (re)connect must wait for its own snapshot"
+    );
+}
+
+/// Small client fixes that are easy to regress.
+#[test]
+fn client_input_and_meta_handling() {
+    let claude = read_template("agent_claude.html");
+    assert!(
+        !claude.contains("myConnectionId"),
+        "undeclared identifier; it threw"
+    );
+    for (name, body) in [
+        ("agent_claude", &claude),
+        ("agent_shell", &read_template("agent_shell.html")),
+    ] {
+        let code = strip_line_comments(body);
+        assert!(
+            !code.contains("charCodeAt(i) & 0xff"),
+            "{name}: typed input must be UTF-8 encoded, not truncated to bytes"
+        );
+        assert!(code.contains("TextEncoder"), "{name}: TextEncoder missing");
+    }
+    let code = strip_line_comments(&claude);
+    assert!(!code.contains("mouseEvents"), "not an xterm.js 5.5 option");
+    assert!(code.contains("registerCsiHandler") && code.contains("1004"));
+    assert!(code.contains("console.error('warren: applyMeta failed'"));
+}
+
+/// Mobile: the input box must be reachable, the keyboard suppression on
+/// xterm's textarea stays (Android IMEs + our Backspace handling deleted
+/// twice), text goes through a separate composer, and the status/actions
+/// are reachable through the top bar's drawer.
+#[test]
+fn mobile_layout_contract() {
+    let body = read_template("agent_claude.html");
+    assert!(
+        !body.contains("overflow-y: hidden"),
+        "the terminal pane must scroll vertically, or the bottom rows \
+         (claude's input box) are clipped on short screens"
+    );
+    assert!(body.contains("function killSoftKb()") && body.contains("'inputmode', 'none'"));
+    assert!(body.contains(r#"id="composer-text""#) && body.contains("\\x1b[200~"));
+    let composer = &body[body.find("const composer =").expect("composer JS")..];
+    let composer = &composer[..composer
+        .find("(function mobileChrome")
+        .unwrap_or(composer.len())];
+    assert!(!composer.contains("xterm-helper-textarea"));
+    for id in [
+        r#"id="mobile-topbar""#,
+        r#"id="drawer-toggle""#,
+        r#"id="state-badge-m""#,
+        r#"href="/admin/agents""#,
+    ] {
+        assert!(body.contains(id), "mobile chrome element missing: {id}");
+    }
+    let base = read_template("base.html");
+    assert!(
+        !base.contains("user-scalable=no") && !base.contains("maximum-scale"),
+        "pinch-zoom must stay possible"
     );
 }
 
@@ -378,9 +454,8 @@ fn agent_claude_template_never_drives_the_tui_grid() {
 ///   - it is declared BEFORE the `watchUserScroll` IIFE that mutates it
 ///     (otherwise the script hits a TDZ throw at `term.open` time and
 ///     no xterm content ever reaches the user)
-///   - `writeBinaryFrame` calls `scrollXtermToBottom()` in the
-///     `pendingFrames === null` path (the only path that fires after
-///     the first `screen_snapshot` apply, i.e. the steady state)
+///   - `writeBinaryFrame` calls `scrollXtermToBottom()` in its steady-state
+///     path (after the connection's first `screen_snapshot` applied)
 ///   - the gate (`if (!userScrolledAwayFromBottom)`) sits between the
 ///     write and the scroll, so a user scrolled up to read scrollback
 ///     is not yanked back to the bottom on every frame.

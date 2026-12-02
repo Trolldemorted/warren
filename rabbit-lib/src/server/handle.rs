@@ -700,6 +700,7 @@ mod tests {
             text: vec!["".into()],
             physical_rows: vec![],
             after_seq: 42,
+            ..Default::default()
         };
         h.publish_meta(EnvelopeBody::ScreenSnapshot(snap.clone()));
 

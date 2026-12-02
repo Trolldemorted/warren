@@ -268,3 +268,55 @@ async fn ack_trims_ring_so_acked_events_are_not_replayed() {
     );
     assert!(matches!(live.body, EnvelopeBody::State(_)));
 }
+
+/// `SendEphemeral` (screen snapshots) goes out with `seq = 0` and is not
+/// kept in the meta ring, so a reconnect never replays a stale snapshot.
+#[tokio::test]
+async fn ephemeral_meta_has_seq_zero_and_is_not_replayed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (cmd_tx, _event_rx, ring) = spawn_link(port);
+
+    let mut c1 = accept(&listener).await;
+    assert!(matches!(
+        next_env(&mut c1).await.body,
+        EnvelopeBody::Hello(_)
+    ));
+    let snap = EnvelopeBody::ScreenSnapshot(rabbit::wire::ScreenSnapshotBody {
+        chan: 1,
+        solicited: true,
+        ..Default::default()
+    });
+    cmd_tx
+        .send(LinkCmd::SendEphemeral(Box::new(snap)))
+        .await
+        .unwrap();
+    cmd_tx
+        .send(LinkCmd::SendMeta(Box::new(state("idle"))))
+        .await
+        .unwrap();
+    let e1 = next_env(&mut c1).await;
+    assert_eq!(e1.seq, 0);
+    assert!(matches!(e1.body, EnvelopeBody::ScreenSnapshot(_)));
+    let e2 = next_env(&mut c1).await;
+    assert!(matches!(e2.body, EnvelopeBody::State(_)));
+    assert!(e2.seq > 0);
+    assert_eq!(
+        ring.snapshot().len(),
+        1,
+        "only the regular meta event is buffered"
+    );
+    drop(c1);
+
+    let mut c2 = accept(&listener).await;
+    assert!(matches!(
+        next_env(&mut c2).await.body,
+        EnvelopeBody::Hello(_)
+    ));
+    let replayed = next_env(&mut c2).await;
+    assert!(
+        matches!(replayed.body, EnvelopeBody::State(_)),
+        "only the State event replays, got {:?}",
+        replayed.body
+    );
+}

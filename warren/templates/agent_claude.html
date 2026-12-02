@@ -114,8 +114,8 @@ button.action { width: 100%; margin-bottom: .25rem; }
    what the JS sends; these styles just hide the affordances so a viewer
    can't even try to type or click. */
 body.viewer-mode .claude-grid { grid-template-columns: minmax(0, 1fr); }
-body.viewer-mode aside { display: none; }
-body.viewer-mode #term { pointer-events: none; }
+body.viewer-mode:not(.drawer-open) aside { display: none; }
+body.viewer-mode aside .action { display: none; }
 body.viewer-mode .mobile-keypad { display: none; }
 #viewer-mode-banner {
   display: none;
@@ -132,13 +132,12 @@ body.viewer-mode #viewer-mode-banner { display: block; }
 /* TUI grid sizing: claude's grid is static (warren's TUI_WIDTH/TUI_HEIGHT,
    set at PTY spawn and never changed), so the canvas is always that size
    and the pane scrolls to fit the viewport. Nothing measures the wrap.
-   `.term-wrap` is the only horizontal scroll container for the pane;
-   xterm's own `.xterm-viewport` carries the vertical scrollbar for
-   scrollback access (wheel-up). xterm-viewport is a child of the
-   canvas, so its vertical scrollbar visually moves with horizontal
-   scroll — the trade-off for keeping buffer history reachable via
-   the UI. */
-.claude-grid .term-wrap { overflow-x: auto; overflow-y: hidden; min-height: 0; }
+   `.term-wrap` scrolls in both directions: horizontally for the width,
+   and vertically when the pane is shorter than the grid (a phone, or a
+   short desktop window). Hiding the vertical overflow clipped the bottom rows,
+   claude's input box among them, were clipped and unreachable. xterm's
+   own `.xterm-viewport` still carries the scrollback (wheel-up). */
+.claude-grid .term-wrap { overflow: auto; overscroll-behavior: contain; min-height: 0; }
 /* JS-revealed counterpart to the stylesheet's `:target` rule. */
 #copy-fallback.open { display: block; }
 #copy-fallback-text {
@@ -252,6 +251,8 @@ body.viewer-mode #viewer-mode-banner { display: block; }
 .keypad-row.row-5 {
   grid-template-columns: 1fr 1fr 3fr 1fr 1fr 1fr 1fr 1fr 1fr;
 }
+.mobile-topbar, #drawer-backdrop, .drawer-only, .mobile-composer { display: none; }
+.keypad-row.row-nav { grid-template-columns: repeat(7, 1fr); }
 .keypad-row.row-6 {
   /* Punctuation row added because shell / CLI work uses
      `--flag`, `./run.sh`, `?` for help, etc. — all common in
@@ -327,11 +328,59 @@ main.container-fluid > .alert { flex: 0 0 auto; }
    viewport). main becomes a flex column so any flash alert or banner
    takes its natural height without shoving the keypad off-screen. */
 @media (max-width: 767.98px), (pointer: coarse) {
-  html, body { height: 100dvh; overflow: hidden; }
+  /* --vvh follows the visual viewport, so the layout shrinks above the
+     soft keyboard instead of sliding under it (see applyVv in JS). */
+  html, body { height: var(--vvh, 100dvh); overflow: hidden; }
   body { padding-top: 0; }
   .navbar.fixed-top { display: none; }
   .agent-chrome { display: none; }
   .claude-grid > aside { display: none; }
+  /* Top bar replaces the hidden navbar + chrome: back link, name,
+     state, font size and a drawer for the aside (status, usage,
+     context, actions). */
+  .mobile-topbar {
+    display: flex; align-items: center; gap: .4rem; flex: 0 0 auto;
+    padding: calc(.25rem + env(safe-area-inset-top)) max(.5rem, env(safe-area-inset-right)) .25rem max(.5rem, env(safe-area-inset-left));
+    background: #161b22; color: #c9d1d9;
+  }
+  .mobile-topbar .mt-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mobile-topbar .mt-btn {
+    min-width: 2.75rem; min-height: 2.75rem; padding: 0 .4rem;
+    background: #21262d; color: #c9d1d9; border: 1px solid #30363d; border-radius: .25rem;
+    text-decoration: none; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .drawer-only { display: block; }
+  body.drawer-open #drawer-backdrop {
+    display: block; position: fixed; inset: 0; z-index: 60; background: rgba(0, 0, 0, .5);
+  }
+  body.drawer-open .claude-grid > aside {
+    display: block; position: fixed; z-index: 70; top: 0; right: 0; bottom: 0;
+    width: min(22rem, 88vw); overflow: auto; background: #fff;
+    padding: calc(1rem + env(safe-area-inset-top)) 1rem calc(1rem + env(safe-area-inset-bottom));
+  }
+  /* Composer: a plain textarea, edited locally and sent whole. */
+  .mobile-composer {
+    display: flex; gap: 4px; padding: 4px; flex: 0 0 auto; order: 3;
+    background: #161b22;
+    padding-left: max(4px, env(safe-area-inset-left));
+    padding-right: max(4px, env(safe-area-inset-right));
+  }
+  #composer-text {
+    flex: 1 1 auto; min-width: 0; font-size: 16px; max-height: 30vh; resize: none;
+    border-radius: .25rem; border: 1px solid #30363d; background: #0d1117; color: #c9d1d9;
+    padding: .4rem .5rem;
+  }
+  body.viewer-mode .mobile-composer { display: none; }
+  /* While the OS keyboard is up for the composer, the keypad would only
+     squeeze the terminal further. */
+  body.composing .mobile-keypad { display: none; }
+  .mobile-keypad.compact .row-1, .mobile-keypad.compact .row-2,
+  .mobile-keypad.compact .row-3, .mobile-keypad.compact .row-4,
+  .mobile-keypad.compact .row-6 { display: none; }
+  .action-toast {
+    top: calc(.5rem + env(safe-area-inset-top)); bottom: auto;
+    left: .5rem; right: .5rem; max-width: none;
+  }
   main.container-fluid {
     height: 100%;
     padding-left: 0;
@@ -349,19 +398,13 @@ main.container-fluid > .alert { flex: 0 0 auto; }
     margin-top: 0;
   }
   .claude-grid .term-wrap {
-    /* Fills the remaining vertical space below the keypad. The xterm
-       canvas is always claude's full static width, so
-       `overflow-x: auto` lets the wrap pan horizontally to read the
-       rest of the line. Vertical scrolling is left to xterm-viewport
-       (its scrollbar lives inside the canvas and moves with
-       horizontal scroll — a real annoyance on narrow viewports, but
-       disabling xterm-viewport's overflow also disables wheel-up
-       scrollback access, which the user relies on to reach older
-       rows). */
+    /* Fills the space between the top bar and the composer/keypad,
+       and pans in both directions; `revealCursor()` keeps claude's
+       cursor (the input line) in view while output arrives. */
     flex: 1 1 auto;
     min-height: 0;
-    overflow-x: auto;
-    overflow-y: hidden;
+    overflow: auto;
+    order: 1;
   }
   .claude-grid .mobile-keypad {
     position: static;
@@ -376,14 +419,25 @@ main.container-fluid > .alert { flex: 0 0 auto; }
        than getting stretched by `min-height: 30vh`. */
     flex: 0 0 auto;
     border-radius: 0;
+    order: 4;
+    padding: 4px max(4px, env(safe-area-inset-right)) calc(4px + env(safe-area-inset-bottom)) max(4px, env(safe-area-inset-left));
   }
-  #prompt-rejected-banner, #viewer-mode-banner { flex: 0 0 auto; margin-top: 0; }
+  #prompt-rejected-banner, #viewer-mode-banner { flex: 0 0 auto; margin-top: 0; order: 2; }
   /* Short-viewport (<=500px tall): shrink keys from 3rem to 2rem so the wrap keeps usable height. */
   @media (max-height: 500px) {
     .mobile-keypad button.key { min-height: 2rem; }
   }
 }
 </style>
+<div class="mobile-topbar" id="mobile-topbar">
+  <a class="mt-btn" href="/admin/agents" aria-label="Back to agents">&lsaquo;</a>
+  <span class="mt-name">{{ agent.name }}</span>
+  <span id="state-badge-m" class="status badge bg-secondary"></span>
+  <button type="button" class="mt-btn" id="font-dec" aria-label="Smaller text">A-</button>
+  <button type="button" class="mt-btn" id="font-inc" aria-label="Larger text">A+</button>
+  <button type="button" class="mt-btn" id="drawer-toggle" aria-controls="agent-aside" aria-expanded="false">Menu</button>
+</div>
+<div id="drawer-backdrop"></div>
 <div class="agent-chrome">
 <div class="d-flex justify-content-between align-items-center mb-3">
   <h1 class="h3 mb-0">claude · {{ agent.name }}</h1>
@@ -406,6 +460,8 @@ main.container-fluid > .alert { flex: 0 0 auto; }
         <span id="state-badge" class="status badge bg-dark">ended</span>
       {% else if s.as_str() == "dead" %}
         <span id="state-badge" class="status badge bg-secondary">offline</span>
+      {% else if s.as_str() == "api_blocked" %}
+        <span id="state-badge" class="status badge bg-danger">api blocked</span>
       {% else %}
         <span id="state-badge" class="status badge bg-secondary">{{ s.as_str() }}</span>
       {% endif %}
@@ -440,6 +496,16 @@ main.container-fluid > .alert { flex: 0 0 auto; }
      that `term.onData` already uses (rabbit_lib::server::handle::
      send_terminal_bytes → Command::SendKeys FIFO), so the server
      side stays unchanged. #}
+  {# Composer for touch devices. The OS keyboard stays suppressed on
+     xterm's hidden textarea (killSoftKb: Android IMEs plus our Backspace
+     handling deleted twice). This is a separate textarea: everything,
+     Backspace included, edits it locally, and Send writes the whole
+     text to the PTY at once, so there is no per-keystroke mirroring. #}
+  <form class="mobile-composer" id="mobile-composer" autocomplete="off">
+    <textarea id="composer-text" rows="1" placeholder="Message claude" enterkeyhint="enter"
+              autocapitalize="sentences" spellcheck="true"></textarea>
+    <button type="submit" class="btn btn-primary" id="composer-send">Send</button>
+  </form>
   <div class="mobile-keypad" id="mobile-keypad">
     <div class="keypad-row row-1">
       <button class="key" type="button" data-action="1">1</button>
@@ -512,6 +578,15 @@ main.container-fluid > .alert { flex: 0 0 auto; }
       <button class="key" type="button" data-action="'">'</button>
       <button class="key" type="button" data-action=";">;</button>
     </div>
+    <div class="keypad-row row-nav">
+      <button class="key key-mod" type="button" data-action="ABC" id="mobile-abc" aria-label="Show or hide letter keys">ABC</button>
+      <button class="key" type="button" data-action="S-Tab" aria-label="Shift+Tab">S-Tab</button>
+      <button class="key" type="button" data-action="^C" aria-label="Ctrl+C">^C</button>
+      <button class="key" type="button" data-action="Home">Home</button>
+      <button class="key" type="button" data-action="End">End</button>
+      <button class="key" type="button" data-action="PgUp">PgUp</button>
+      <button class="key" type="button" data-action="PgDn">PgDn</button>
+    </div>
   </div>
   <div id="prompt-rejected-banner" role="status" aria-live="polite"></div>
 <!-- Copy fallback. uBlock Origin's ClickFix filter flags pages whose text
@@ -546,7 +621,11 @@ main.container-fluid > .alert { flex: 0 0 auto; }
 <div id="viewer-mode-banner" role="status" aria-live="polite">
   read-only viewer mode — input disabled
 </div>
-  <aside>
+  <aside id="agent-aside">
+    <div class="drawer-only mb-3">
+      <button type="button" class="btn btn-outline-secondary w-100 mb-1" id="copy-btn-m">Copy all</button>
+      <a class="btn btn-outline-secondary w-100" href="/agent/{{ agent.id }}/shell">Shell</a>
+    </div>
     <h2 class="h6">Status</h2>
     <dl class="small mb-3">
       <dt>id</dt><dd><code class="text-muted">{{ agent.id }}</code></dd>
@@ -651,34 +730,6 @@ const term = new Terminal({ cols: TERM_COLS, rows: TERM_ROWS,
   fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
   fontSize: 13,
   scrollback: 5000,
-  // + Firefox-quirk fix: claude's TUI enables DECSET mouse-tracking
-  // modes (`\x1b[?1000h / ?1002h / ?1003h / ?1006h`) so its UI can react
-  // to clicks. With `mouseEvents: true` (the default), xterm.js installs
-  // MouseEvent listeners and *forwards every click/hover to claude as an
-  // SGR report `\x1b[<button;col;rowM`*. On Firefox desktop this is a
-  // disaster:
-  //
-  //   1. Hover emits `1003h`-style motion reports at every frame, which
-  //      claude re-renders against → render storm that visibly wipes the
-  //      screen for users who haven't even clicked yet ("screen is black
-  //      from the beginning").
-  //   2. Each render storms in turn lets the late-arriving `screen_snapshot`
-  //      hit a freshly-cleared VT, so the `applyMeta` reset on the browser
-  //      writes an empty grid → terminal pane goes blank.
-  //   3. The spurious SGR reports also trickle back through `term.onData`.
-  //      `onData` forwards the raw bytes xterm produces, except for
-  //      Backspace: a small `attachCustomKeyEventHandler` below returns
-  //      false for Backspace to suppress xterm's default keymap so it
-  //      can't double-emit on top of the `\x7f` the LatinIME fix sends.
-  //
-  // Setting `mouseEvents: false` disables the canvas MouseEvent listeners
-  // while keeping keyboard event handling, click-to-focus, and the helper
-  // textarea intact. claude's TUI still emits the modes, but xterm.js
-  // ignores them — phantom reports never reach the PTY, the render storm
-  // stays gone, and the Backspace shim below reverts to a clean keyboard
-  // codepath. Trade-off: claude's mouse-driven UI affordances won't
-  // respond to clicks (acceptable — the War UI is keyboard-driven).
-  mouseEvents: false,
   theme: { background: '#0d1117', foreground: '#c9d1d9' } });
 // Tracks whether the user has manually scrolled *away* from the
 // bottom of the xterm scrollback to read history. While true, we
@@ -698,6 +749,28 @@ const term = new Terminal({ cols: TERM_COLS, rows: TERM_ROWS,
 let userScrolledAwayFromBottom = false;
 
 term.open(document.getElementById('term'));
+// Mouse tracking (9, 1000-1003, 1005, 1006, 1015, 1016) and focus
+// reporting (1004) must never be active in this emulator: N viewers share
+// one PTY, and every hover/click/focus report would reach claude as input
+// (motion reports caused render storms on Firefox, and each report also
+// counted as typing for the snapshot gate). claude still enables them; we
+// drop those parameters before xterm.js acts on them.
+// (`mouseEvents: false` used to be passed to the constructor for this; it
+// is not an xterm.js 5.5 option and did nothing.)
+const SWALLOWED_MODES = new Set([9, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1015, 1016]);
+function swallowModes(params, final) {
+  const flat = params.map(p => Array.isArray(p) ? p[0] : p);
+  if (!flat.some(p => SWALLOWED_MODES.has(p))) return false;  // default handler
+  const rest = flat.filter(p => !SWALLOWED_MODES.has(p));
+  if (rest.length) term.write('\x1b[?' + rest.join(';') + final);
+  return true;
+}
+term.parser.registerCsiHandler({ prefix: '?', final: 'h' }, p => swallowModes(p, 'h'));
+term.parser.registerCsiHandler({ prefix: '?', final: 'l' }, p => swallowModes(p, 'l'));
+// With mouse tracking off, xterm turns the wheel into arrow keys while the
+// alternate buffer is active (claude's fullscreen renderer), which would
+// cycle claude's prompt history. Ignore the wheel there instead.
+term.attachCustomWheelEventHandler(() => term.buffer.active.type !== 'alternate');
 // Skip the initial `term.focus()` on touch devices — focusing the
 // helper textarea is what summons the OS soft keyboard on page load,
 // which then overlays the page and partially hides the custom keypad.
@@ -768,11 +841,57 @@ window.term = term;
 // recreated on term re-open, so we cache the selector via
 // `.xterm-viewport` (one per term).
 function scrollXtermToBottom() {
-  const vp = term.element && term.element.querySelector('.xterm-viewport');
-  if (!vp) return;
-  vp.scrollTop = vp.scrollHeight;
+  term.scrollToBottom();
 }
 scrollXtermToBottom();
+
+// When the pane is smaller than the grid (phones, short windows), keep
+// claude's cursor, i.e. the input line, inside the visible part of
+// `.term-wrap`. Stops following once the user pans the pane themselves,
+// and resumes when they type.
+const termWrap = document.querySelector('.claude-grid .term-wrap');
+let wrapFollowsCursor = true;
+if (termWrap) {
+  ['touchstart', 'wheel'].forEach(t =>
+    termWrap.addEventListener(t, () => { wrapFollowsCursor = false; }, { passive: true }));
+}
+function revealCursor() {
+  const screen = term.element && term.element.querySelector('.xterm-screen');
+  if (!screen || !termWrap) return;
+  if (termWrap.scrollHeight <= termWrap.clientHeight + 1 &&
+      termWrap.scrollWidth <= termWrap.clientWidth + 1) return;
+  const cellH = screen.clientHeight / term.rows;
+  const cellW = screen.clientWidth / term.cols;
+  const y = term.buffer.active.cursorY * cellH;
+  const x = term.buffer.active.cursorX * cellW;
+  const top = termWrap.scrollTop, h = termWrap.clientHeight;
+  if (y < top + cellH || y + cellH * 3 > top + h) termWrap.scrollTop = Math.max(0, y + cellH * 3 - h);
+  const left = termWrap.scrollLeft, w = termWrap.clientWidth;
+  if (x < left || x + cellW * 2 > left + w) termWrap.scrollLeft = Math.max(0, x - w / 2);
+}
+let revealQueued = false;
+function scheduleReveal() {
+  if (!wrapFollowsCursor || revealQueued) return;
+  revealQueued = true;
+  requestAnimationFrame(() => {
+    revealQueued = false;
+    term.write('', revealCursor);
+  });
+}
+
+// Track the visual viewport so the page (keypad, composer) sits above the
+// soft keyboard instead of underneath it. Skipped while pinch-zoomed.
+if (window.visualViewport) {
+  const vv = window.visualViewport;
+  const applyVv = () => {
+    if (Math.abs(vv.scale - 1) > 0.01) return;
+    document.documentElement.style.setProperty('--vvh', vv.height + 'px');
+    window.scrollTo(0, 0);
+    scheduleReveal();
+  };
+  vv.addEventListener('resize', applyVv);
+  applyVv();
+}
 
 // Claude's grid is STATIC. warren's `TUI_WIDTH` / `TUI_HEIGHT` decide it
 // once, at PTY spawn, and rabbit never changes it. The browser renders that
@@ -796,6 +915,7 @@ window.__lastRows = TERM_ROWS;
 // WebSocket + connection state.
 let ws = null;
 let wsBackoff = 500;
+let reconnectTimer = null;
 let connected = false;
 
 // kill the soft keyboard. xterm.js focuses its helper
@@ -831,71 +951,162 @@ let connected = false;
   }, true);
 })();
 
-// — buffer that holds live binary
-// frames between WS open and the first `screen_snapshot` apply, so the
-// snapshot's `after_seq` watermark can trim frames the snapshot already
-// covers. Set to `null` after the first snapshot applies (no further
-// snapshots are expected on this socket — the server only requests one,
-// at WS-open time, from ws_browser.rs). While non-null, every binary
-// frame is appended to the buffer AND written to xterm — only the
-// snapshot apply drains the buffer.
+// Terminal sync, per WebSocket connection.
+//
+// On connect the server sends the replay ring (recent raw PTY chunks), then
+// rabbit answers a snapshot request with its VT state: `scrollback_rows`
+// (history above the screen), the visible grid, the cursor, and `after_seq`,
+// the seq of the last PTY chunk that grid reflects. Until that snapshot
+// arrives, frames are queued and NOT painted: a replay that starts in the
+// middle of claude's cursor-addressed redraws only produces fragments.
+// The first snapshot then rebuilds the terminal from scratch (reset,
+// history, grid) and paints the queued frames that come after `after_seq`.
+// From then on, frames at or below the watermark are duplicates (rabbit's
+// seqs only grow, across claude respawns and rabbit restarts) and dropped.
+// If no snapshot arrives within SNAPSHOT_WAIT_MS, the raw replay is shown
+// as a fallback and the snapshot still applies when it lands.
 const PENDING_FRAMES_MAX = 4096;
-let pendingFrames = []; // null after first snapshot apply
-// Highest seq xterm has actually written on the Claude channel since
-// this page loaded. Survives WS reconnects — `connectWs` does not
-// reset it — so a stale `ScreenSnapshot` whose `after_seq` is below
-// this watermark can be dropped without repainting. It also tells the
-// snapshot apply whether the replay buffer already put this session's
-// output on the canvas (see the guard in the `screen_snapshot` case).
-// The server
-// only requests one snapshot per session (gated by
-// `try_mark_first_browser_snapshot` in rabbit-lib), but the rabbit
-// → warren link's bounded meta ring can still replay unacked frames
-// (acks fire every 16 envelopes / 2 s) when a flap happens during a
-// modal cleanup. Without the client guard, such a replay would reset
-// xterm and silently drop any pendingFrames that were already trimmed
-// to `keep=[]` on the first apply — losing in-progress typed bytes.
-// 0 at first WS open so the initial late-join snapshot (which has
-// `after_seq` = latest PTY seq at snapshot time, i.e. > 0 in
-// practice, ≥ 0 in degenerate cases) passes through.
-let lastWrittenSeq = 0;
+const SNAPSHOT_WAIT_MS = 1500;
+let awaitingSnapshot = true;   // until this connection's first snapshot
+let deferPaint = true;         // queued frames are not painted yet
+let pendingFrames = [];        // {seq, data}, arrival order
+let snapshotTimer = null;
+let lastWrittenSeq = 0;        // highest seq painted or covered by a snapshot
+let dupSinceMs = 0;
 // Wall-clock ms of the last keystroke this page forwarded to the PTY
-// (both the `term.onData` path and the on-screen keypad). The snapshot
-// apply uses it to decide whether it is safe to repaint the visible
-// grid: a snapshot's input row reflects PTY state at capture time, so
-// keystrokes still in flight are not in it, and repainting over the
-// line the operator is composing makes their text vanish.
-// Keystroke-to-echo settle window. A snapshot captured inside it may
-// predate the operator's last keystroke, so its input row is stale.
+// (both the `term.onData` path and the on-screen keypad). A later,
+// in-place snapshot repaint is skipped inside the settle window: its
+// input row reflects PTY state at capture time, so keystrokes still in
+// flight are missing from it, and repainting over the line the operator
+// is composing makes their text vanish.
 const TYPING_SETTLE_MS = 1500;
 let lastInputAtMs = 0;
-function markInputSent() { lastInputAtMs = Date.now(); }
-// Seeding scrollback is only correct once per page: a second snapshot
-// on the same page (WS reconnect) would otherwise duplicate every
-// history line already in xterm's buffer.
-let historySeeded = false;
+function markInputSent() { lastInputAtMs = Date.now(); wrapFollowsCursor = true; }
 
+// Clear everything, including modes. claude enables bracketed paste once at
+// startup, so re-assert it or desktop pastes would arrive unwrapped.
+function resetTerm() {
+  term.reset();
+  term.write('\x1b[?2004h');
+}
+function paintFrame(seq, data) {
+  if (seq <= lastWrittenSeq) return;
+  lastWrittenSeq = seq;
+  term.write(bytesToUtf8(data));
+  if (!userScrolledAwayFromBottom) scrollXtermToBottom();
+}
+function queuePending(seq, data) {
+  pendingFrames.push({ seq, data });
+  if (pendingFrames.length > PENDING_FRAMES_MAX) pendingFrames.shift();
+  if (!deferPaint) paintFrame(seq, data);   // fallback timer already fired
+}
+function noteDuplicate() {
+  // Nothing but duplicates for 5 s means our watermark is ahead of the
+  // sender (wall clock stepped back across a rabbit restart). Reconnect:
+  // the next first snapshot resets the watermark.
+  const now = Date.now();
+  if (!dupSinceMs) dupSinceMs = now;
+  else if (now - dupSinceMs > 5000) { dupSinceMs = 0; try { ws.close(); } catch {} }
+}
 function writeBinaryFrame(seq, data) {
-  if (seq > lastWrittenSeq) lastWrittenSeq = seq;
-  if (pendingFrames === null) {
-    term.write(bytesToUtf8(data));
-    // Re-pin to the bottom on every frame *unless* the user has
-    // explicitly scrolled up to read scrollback. See
-    // `userScrolledAwayFromBottom` for the full rationale.
-    if (!userScrolledAwayFromBottom) scrollXtermToBottom();
+  if (awaitingSnapshot) return queuePending(seq, data);
+  if (seq <= lastWrittenSeq) return noteDuplicate();
+  dupSinceMs = 0;
+  lastWrittenSeq = seq;
+  term.write(bytesToUtf8(data));
+  if (!userScrolledAwayFromBottom) scrollXtermToBottom();
+  scheduleReveal();
+}
+function armSnapshotWait() {
+  awaitingSnapshot = true;
+  deferPaint = true;
+  pendingFrames = [];
+  clearTimeout(snapshotTimer);
+  snapshotTimer = null;
+}
+function startSnapshotTimer() {
+  clearTimeout(snapshotTimer);
+  snapshotTimer = setTimeout(() => {
+    snapshotTimer = null;
+    if (!awaitingSnapshot || !deferPaint) return;
+    deferPaint = false;
+    console.warn('warren: no ScreenSnapshot after ' + SNAPSHOT_WAIT_MS + 'ms; showing the raw replay');
+    for (const f of pendingFrames) paintFrame(f.seq, f.data);
+  }, SNAPSHOT_WAIT_MS);
+}
+function rowsHaveContent(rows) {
+  return Array.isArray(rows) && rows.some(r => typeof r === 'string' && r.trim().length > 0);
+}
+// Visible grid rows of a snapshot, bounded by xterm's row count (the VT
+// and xterm normally match: both come from warren's TUI_WIDTH/HEIGHT).
+function snapshotGrid(env) {
+  const termRows = Math.max(1, term.rows);
+  const vtRows = Math.max(1, Number(env.rows) || termRows);
+  const n = Math.min(vtRows, termRows);
+  const rows = Array.isArray(env.physical_rows) ? env.physical_rows : [];
+  return { rows: rows.slice(-n), topSkipped: vtRows - n };
+}
+// Absolute repaint of the visible grid plus cursor. Each row is addressed,
+// erased (\x1b[2K) and rewritten; autowrap is off meanwhile so an
+// over-wide row cannot scroll. Touches nothing above row 1.
+function paintGrid(env) {
+  const g = snapshotGrid(env);
+  let out = '\x1b[0m\x1b[?7l';
+  for (let i = 0; i < term.rows; i++) {
+    const row = i < g.rows.length ? String(g.rows[i]).replace(/\s+$/, '') : '';
+    out += '\x1b[' + (i + 1) + ';1H\x1b[2K' + row;
+  }
+  const r = Math.max(0, Math.min((env.cursor_row || 0) - g.topSkipped, term.rows - 1)) + 1;
+  const c = Math.max(0, Math.min(env.cursor_col || 0, term.cols - 1)) + 1;
+  out += '\x1b[?7h\x1b[' + r + ';' + c + 'H' + (env.cursor_visible === false ? '\x1b[?25l' : '\x1b[?25h');
+  term.write(out);
+}
+// Split history lines at the terminal width so the line count below is
+// exact (physical rows already fit; merged alt-screen lines may not).
+function historyRows(lines) {
+  const cols = Math.max(1, term.cols);
+  const out = [];
+  for (const l of lines) {
+    const s = String(l);
+    if (s.length <= cols) { out.push(s); continue; }
+    for (let i = 0; i < s.length; i += cols) out.push(s.slice(i, i + cols));
+  }
+  return out;
+}
+// First snapshot of a connection: rebuild the terminal from rabbit's VT.
+function seedFromSnapshot(env) {
+  resetTerm();
+  utf8Decoder = new TextDecoder('utf-8', { stream: true });
+  const history = historyRows(Array.isArray(env.scrollback_rows) ? env.scrollback_rows : []);
+  if (history.length) {
+    // Written from (0,0) of an empty buffer. The trailing rows-1 line
+    // feeds scroll exactly history.length lines into xterm's scrollback
+    // and leave a blank screen for the grid.
+    term.write(history.join('\r\n') + '\r\n' + '\n'.repeat(Math.max(0, term.rows - 1)) + '\x1b[H');
+  }
+  if (env.alt_screen) term.write('\x1b[?1049h');
+  paintGrid(env);
+}
+function finishSnapshotWait(env) {
+  clearTimeout(snapshotTimer);
+  snapshotTimer = null;
+  const frames = pendingFrames;
+  const afterSeq = Number(env.after_seq || 0);
+  pendingFrames = [];
+  awaitingSnapshot = false;
+  deferPaint = false;
+  const blank = !rowsHaveContent(env.physical_rows) &&
+    !(Array.isArray(env.scrollback_rows) && env.scrollback_rows.length);
+  if (blank) {
+    // Nothing to rebuild from (no claude process right now): keep what
+    // the replay shows rather than wiping it.
+    for (const f of frames) paintFrame(f.seq, f.data);
     return;
   }
-  pendingFrames.push({ seq, data });
-  if (pendingFrames.length > PENDING_FRAMES_MAX) {
-    // Defensive cap: bounds memory between WS open and the first
-    // snapshot apply even under pathological conditions (e.g. snapshot
-    // envelope somehow dropped). Normal RTT is ~50ms so this never
-    // trips; if it does the oldest frames are sacrificed, which is
-    // fine because xterm already drew them and the snapshot will
-    // overwrite them anyway.
-    pendingFrames.shift();
-  }
-  term.write(bytesToUtf8(data));
+  seedFromSnapshot(env);
+  lastWrittenSeq = afterSeq;
+  for (const f of frames) paintFrame(f.seq, f.data);   // only seq > afterSeq paint
+  term.write('', () => { term.scrollToBottom(); revealCursor(); });
 }
 
 // LatinIME backspace fix. Some Android soft keyboards (LatinIME on
@@ -1088,6 +1299,14 @@ function setConnected(c) {
     stateBadge.textContent = 'disconnected';
     stateBadge.className = 'status badge bg-secondary';
   }
+  mirrorBadge();
+}
+// The mobile top bar shows a copy of the state badge.
+function mirrorBadge() {
+  const m = document.getElementById('state-badge-m');
+  if (!m || !stateBadge) return;
+  m.textContent = stateBadge.textContent;
+  m.className = stateBadge.className;
 }
 
 function setBadge(state) {
@@ -1097,13 +1316,14 @@ function setBadge(state) {
   // itself closes; that's a distinct case from "rabbit is gone."
   const labels = {
     starting: 'starting', idle: 'idle', running: 'running',
-    ended: 'ended', dead: 'offline'
+    ended: 'ended', dead: 'offline', api_blocked: 'api blocked'
   };
   stateBadge.textContent = labels[state] || state;
   stateBadge.className = 'status badge bg-' + ({
     idle: 'success', running: 'warning', starting: 'info',
-    ended: 'dark', dead: 'secondary'
+    ended: 'dark', dead: 'secondary', api_blocked: 'danger'
   }[state] || 'secondary');
+  mirrorBadge();
 }
 
 // Local keystroke forwarding: typed bytes go to the browser WS so they reach
@@ -1118,9 +1338,12 @@ term.onData(data => {
   // The server drops them, but skipping the send saves a round trip and
   // means a misconfigured proxy can't log viewer keystrokes.
   if (viewerMode) return;
-  const buf = new Uint8Array(1 + data.length);
+  // UTF-8, not `charCodeAt & 0xff`: that mangled every non-ASCII
+  // character (umlauts, emoji, pasted text).
+  const enc = utf8Encoder.encode(data);
+  const buf = new Uint8Array(1 + enc.length);
   buf[0] = 0x01;
-  for (let i = 0; i < data.length; i++) buf[i + 1] = data.charCodeAt(i) & 0xff;
+  buf.set(enc, 1);
   markInputSent();
   ws.send(buf);
 });
@@ -1169,18 +1392,27 @@ const KEY_BYTES = {
   'Down':  [0x1b, 0x5b, 0x42],
   'Right': [0x1b, 0x5b, 0x43],
   'Left':  [0x1b, 0x5b, 0x44],
+  'Home':  [0x1b, 0x5b, 0x48],
+  'End':   [0x1b, 0x5b, 0x46],
+  'PgUp':  [0x1b, 0x5b, 0x35, 0x7e],
+  'PgDn':  [0x1b, 0x5b, 0x36, 0x7e],
+  'S-Tab': [0x1b, 0x5b, 0x5a],   // claude: cycle permission mode
+  '^C':    [0x03],
 };
+// xterm-style modifier encoding for cursor keys: CSI 1 ; <mod> <final>.
+const CSI_FINAL = { Up: 'A', Down: 'B', Right: 'C', Left: 'D', Home: 'H', End: 'F' };
 const keypad = document.getElementById('mobile-keypad');
 let shiftActive = false;
 let ctrlArmed = false;
 let altArmed = false;
 function sendBytes(bytes) {
-  if (!connected || !ws || viewerMode || !bytes || !bytes.length) return;
+  if (!connected || !ws || viewerMode || !bytes || !bytes.length) return false;
   const buf = new Uint8Array(1 + bytes.length);
   buf[0] = MOBILE_CHAN;
   for (let i = 0; i < bytes.length; i++) buf[i + 1] = bytes[i] & 0xff;
   markInputSent();
   ws.send(buf);
+  return true;
 }
 function syncModUi() {
   // The active class gives the modifier a colored state so the user
@@ -1193,6 +1425,12 @@ function syncModUi() {
 }
 function handleKeyAction(action) {
   if (!action) return;
+  if (action === 'ABC') {
+    const compact = keypad.classList.toggle('compact');
+    try { localStorage.setItem('warren.keypad', compact ? 'compact' : 'full'); } catch {}
+    document.getElementById('mobile-abc')?.classList.toggle('active', !compact);
+    return;
+  }
   // Modifier keys: toggle state, no byte sent.
   if (action === 'Shift') {
     shiftActive = !shiftActive;
@@ -1221,37 +1459,136 @@ function handleKeyAction(action) {
       if (up !== c.toLowerCase()) c = up;
     }
     const code = c.charCodeAt(0);
-    if (ctrlArmed && c.toLowerCase() >= 'a' && c.toLowerCase() <= 'z') {
+    if (ctrlArmed && ((c.toLowerCase() >= 'a' && c.toLowerCase() <= 'z') || '@[\\]^_'.includes(c))) {
       // Ctrl+letter as a single control-character byte. PTY line
       // discipline delivers SIGINT-on-Ctrl-C, EOF-on-Ctrl-D, etc.
       sendBytes([code & 0x1f]);
-      ctrlArmed = false;
+    } else if (ctrlArmed && c === '?') {
+      sendBytes([0x7f]);
     } else if (altArmed && /[\x20-\x7e]/.test(c)) {
       // Alt+letter as ESC + letter (readline Meta chords; bash ESC-B
       // = backward-word, ESC-F = forward-word).
       sendBytes([0x1b, code & 0xff]);
-      altArmed = false;
     } else {
       sendBytes([code & 0xff]);
     }
-    if (shiftActive) shiftActive = false;
+    // Modifiers are one-shot for every key, not only for letters (Ctrl
+    // used to stay armed after a non-letter and ambush the next letter).
+    shiftActive = ctrlArmed = altArmed = false;
     syncModUi();
     return;
   }
-  // Special keys.
-  const bytes = KEY_BYTES[action];
+  // Special keys, with Shift/Alt/Ctrl applied the way xterm encodes them.
+  const mod = 1 + (shiftActive ? 1 : 0) + (altArmed ? 2 : 0) + (ctrlArmed ? 4 : 0);
+  let bytes = KEY_BYTES[action];
+  if (action === 'Tab' && shiftActive) bytes = KEY_BYTES['S-Tab'];
+  else if (action === 'Enter' && (shiftActive || altArmed)) bytes = [0x1b, 0x0d];  // newline in claude
+  else if (CSI_FINAL[action] && mod > 1) bytes = [...utf8Encoder.encode('\x1b[1;' + mod + CSI_FINAL[action])];
+  else if (altArmed && bytes && bytes.length === 1) bytes = [0x1b, bytes[0]];       // Alt+Bksp etc.
   if (bytes) sendBytes(bytes);
+  shiftActive = ctrlArmed = altArmed = false;
+  syncModUi();
 }
+// Held Backspace / arrows / paging repeat like a hardware keyboard.
+const REPEATABLE = new Set(['Bksp', 'Up', 'Down', 'Left', 'Right', 'PgUp', 'PgDn']);
+let repeatDelay = null, repeatTick = null;
+function stopRepeat() {
+  clearTimeout(repeatDelay);
+  clearInterval(repeatTick);
+  repeatDelay = repeatTick = null;
+}
+window.addEventListener('blur', stopRepeat);
 if (keypad) {
+  // Touch devices start with the compact keypad (control and navigation
+  // keys; text goes through the composer). ABC shows the letter rows.
+  let keypadPref = null;
+  try { keypadPref = localStorage.getItem('warren.keypad'); } catch {}
+  if (window.matchMedia('(pointer: coarse)').matches && keypadPref !== 'full') {
+    keypad.classList.add('compact');
+  }
+  document.getElementById('mobile-abc')?.classList.toggle('active', !keypad.classList.contains('compact'));
   keypad.querySelectorAll('button.key[data-action]').forEach(btn => {
     btn.addEventListener('pointerdown', e => {
       if (viewerMode) return;
       if (e.button !== undefined && e.button !== 0) return;
       e.preventDefault();
-      handleKeyAction(btn.dataset.action);
+      const a = btn.dataset.action;
+      handleKeyAction(a);
+      if (REPEATABLE.has(a)) {
+        stopRepeat();
+        repeatDelay = setTimeout(() => {
+          repeatTick = setInterval(() => handleKeyAction(a), 70);
+        }, 400);
+      }
     });
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach(t => btn.addEventListener(t, stopRepeat));
   });
 }
+
+// Composer: the text is edited locally (native keyboard, autocorrect,
+// dictation, paste) and sent as one bracketed paste followed by Enter,
+// the same bytes rabbit writes for a prompt. Raw bytes rather than a
+// `prompt` envelope, because a prompt is rejected while the agent is
+// running or API-blocked, and the operator must still be able to answer
+// dialogs or say "continue" then.
+const composer = document.getElementById('mobile-composer');
+const composerText = document.getElementById('composer-text');
+const composerSend = document.getElementById('composer-send');
+function composerBytes(text) {
+  const clean = text.replace(/\x1b/g, '').replace(/\r\n?/g, '\n');
+  if (clean === '') return [0x0d];
+  return [...utf8Encoder.encode('\x1b[200~' + clean.replace(/\n/g, '\r') + '\x1b[201~'), 0x0d];
+}
+function growComposer() {
+  composerText.style.height = 'auto';
+  composerText.style.height = Math.min(composerText.scrollHeight, 160) + 'px';
+}
+if (composer && composerText && composerSend) {
+  composer.addEventListener('submit', e => {
+    e.preventDefault();
+    if (!sendBytes(composerBytes(composerText.value))) {
+      showActionToast('not connected — text kept', 'error');
+      return;
+    }
+    composerText.value = '';
+    growComposer();
+  });
+  // Keep focus in the textarea so the OS keyboard stays up between sends.
+  composerSend.addEventListener('pointerdown', e => e.preventDefault());
+  composerText.addEventListener('input', growComposer);
+  composerText.addEventListener('focus', () => document.body.classList.add('composing'));
+  composerText.addEventListener('blur', () => document.body.classList.remove('composing'));
+}
+
+// Mobile top bar: drawer with the aside, copy, font size.
+(function mobileChrome() {
+  const toggle = document.getElementById('drawer-toggle');
+  const backdrop = document.getElementById('drawer-backdrop');
+  const setDrawer = open => {
+    document.body.classList.toggle('drawer-open', open);
+    if (toggle) toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+  };
+  if (toggle) toggle.addEventListener('click', () => setDrawer(!document.body.classList.contains('drawer-open')));
+  if (backdrop) backdrop.addEventListener('click', () => setDrawer(false));
+  document.querySelectorAll('button.action').forEach(b => b.addEventListener('click', () => setDrawer(false)));
+  document.getElementById('copy-btn-m')?.addEventListener('click', () => { setDrawer(false); copyAll(); });
+  // Font size changes the cell size only; the grid stays TERM_COLS x
+  // TERM_ROWS, so this never touches the PTY winsize.
+  const setFont = px => {
+    px = Math.max(7, Math.min(18, px));
+    term.options.fontSize = px;
+    try { localStorage.setItem('warren.font', String(px)); } catch {}
+    scheduleReveal();
+  };
+  document.getElementById('font-dec')?.addEventListener('click', () => setFont(term.options.fontSize - 1));
+  document.getElementById('font-inc')?.addEventListener('click', () => setFont(term.options.fontSize + 1));
+  if (window.matchMedia('(pointer: coarse)').matches) {
+    let stored = null;
+    try { stored = Number(localStorage.getItem('warren.font')); } catch {}
+    if (stored) setFont(stored);
+  }
+  mirrorBadge();
+})();
 
 // Envelope body shapes per rabbit_lib::wire::EnvelopeBody.
 function applyMeta(env) {
@@ -1401,7 +1738,7 @@ function applyMeta(env) {
       break;
     case 'cleared':
       if (env.hard) {
-        term.reset();
+        resetTerm();
       }
       break;
     case 'prompt_rejected':
@@ -1409,226 +1746,34 @@ function applyMeta(env) {
       // tied to the original prompt id. The banner clears itself on the
       // next state transition (turn finishes) so it doesn't pile up if
       // several back-to-back rejections arrive.
-      //
-      // Cross-tab filter: only show the banner on the originating tab.
-      // HTTP / bg-task rejections have `by_connection_id: null` and
-      // surface on every tab.
-      if (myConnectionId && env.by_connection_id &&
-          env.by_connection_id !== myConnectionId) {
-        break;
-      }
+      // Shown on every tab: the server no longer tells a tab its own
+      // connection id, so there is nothing to filter on. (The old filter
+      // referenced an undeclared connection-id variable and threw.)
       promptRejectedBanner.textContent =
         `prompt #${(env.id || '').slice(0, 8)} rejected: ${env.reason || 'agent is busy'}`;
       promptRejectedBanner.classList.add('visible');
       break;
-    case 'screen_snapshot':
-      // — two-step apply:
-      //   1. trim any buffered live binary frames whose seq ≤
-      //      `env.after_seq` (rabbit already folded those bytes into
-      //      the snapshot grid, so re-applying them would paint
-      //      stale rows on top of the snapshot's authoritative grid);
-      //   2. apply the snapshot, then re-write the still-relevant
-      //      live frames in seq order so the user sees the snapshot's
-      //      authoritative state with no flicker or "discarded
-      //      characters" UX.
-      //
-      // The doc-style (Phase B) notes still apply
-      // (mouse-tracking fix upstack, empty-snapshot guard): if every
-      // row is whitespace we skip the apply entirely — the buffered
-      // frames are already a closer approximation of the user's
-      // current view.
-      if (!Array.isArray(env.text)) break;
-      // Stale-snapshot guard. After the first snapshot applies,
-      // `pendingFrames === null` and `lastWrittenSeq` already covers
-      // every byte xterm has drawn. A late snapshot whose
-      // `after_seq < lastWrittenSeq` reflects older PTY state — it
-      // carries no information the user doesn't already see, and
-      // re-applying would repaint over in-progress bytes that
-      // haven't been typed into a `pendingFrame` (they went straight
-      // to xterm). Drop it silently; the next genuine
-      // snapshot — when rabbit's modal `/usage`/`/context` cleanup
-      // publishes one with `after_seq ≥ lastWrittenSeq` — still
-      // applies normally. Skipping this guard produced the
-      // "spurious claude banner" / "command I typed disappeared"
-      // glitches on desktop and mobile alike.
-      if (pendingFrames === null) {
-        const incomingAfter = Number(env.after_seq || 0);
-        if (incomingAfter < lastWrittenSeq) {
-          break;
-        }
-      }
-      const hasContent = env.text.some(
-        row => typeof row === 'string' && row.trim().length > 0,
-      );
-      if (!hasContent) {
-// the late-join snapshot has
-        // no paintable content (e.g. claude is mid-turn and the
-        // scrollback is still being populated, or the visible rows
-        // are all whitespace). Skipping the apply preserves
-        // whatever xterm already drew — but the binary-frame gate
-        // must still be dropped here, otherwise every subsequent
-        // frame keeps piling into `pendingFrames` (capped at
-        // 4096) and xterm shows a black canvas with the cursor at
-        // (0,0) forever. Reset the gate; flush any already-buffered
-        // frames so the user sees what was being typed.
-        if (pendingFrames !== null) {
-          for (const f of pendingFrames) {
-            term.write(bytesToUtf8(f.data));
-          }
-          pendingFrames = null;
-        }
+    case 'screen_snapshot': {
+      if (!Array.isArray(env.physical_rows)) break;
+      // First snapshot on this connection: rebuild from it.
+      if (awaitingSnapshot) {
+        finishSnapshotWait(env);
         break;
       }
+      // Already in sync: a later snapshot (the restore after a /context
+      // scrape) repaints the grid in place and never resets.
       const afterSeq = Number(env.after_seq || 0);
-// only frames with `seq > afterSeq` survive the trim.
-      // `findIndex` returns the first frame strictly past the
-      // watermark — anything at or before is guaranteed to be folded
-      // into the snapshot's grid.
-      let keep;
-      if (pendingFrames === null) {
-        keep = [];
-      } else {
-        const idx = pendingFrames.findIndex(f => f.seq > afterSeq);
-        keep = idx >= 0 ? pendingFrames.slice(idx) : [];
-      }
-// drop the gate entirely now that the first snapshot has
-      // been applied. There is no further snapshot expected on this
-      // socket (only the late-join flow asks for one, and it lives
-      // server-side — fired right after the replay-buffer flush), so
-      // every subsequent binary frame writes through to xterm directly.
-      pendingFrames = null;
-      // Guard: a snapshot that lands on top of bytes we already have is
-      // painting over a live screen. `lastWrittenSeq > 0` means the
-      // replay buffer delivered this session's output first, so that
-      // output — and the scrollback it built — is on the canvas. The
-      // reset this used to do was a full RIS: it wiped the buffer, so
-      // the buffer ended up exactly `rows` tall, `scrollHeight` equalled
-      // `clientHeight`, and the pane had no scroll range at all. A fresh
-      // navigation could not scroll up at all. Warn so an operator who
-      // sees the screen repaint unexpectedly can correlate it.
-      if (lastWrittenSeq > 0) {
-        console.warn(
-          'warren: ScreenSnapshot applied over ' + lastWrittenSeq +
-          ' already-written frame(s); repainting rows in place to preserve scrollback'
-        );
-      }
-// `avt::Buffer::text()` returns the
-      // *entire* line history (scrollback + visible rows + a trailing
-      // empty line), not just the visible portion. Verified empirically
-      // against `avt 0.18`: a 20×3 terminal fed 10 lines reports
-      // `text().len() == 11`. Writing that to a 40-row xterm would
-      // scroll the visible content up by `text.length - rows` rows, so
-      // the user's input ends up far below where the snapshot intended
-      // (and lines that exist in both scrollback and the visible area
-      // render twice). The trailing `'\r\n'` is also dropped — without it, the cursor
-      // sits at the end of the last written line, and CSI H below
-      // repositions absolutely. With it, the cursor would move one
-      // line past the bottom (even with no scrollback), forcing
-      // another scroll-up and landing the cursor on a blank row.
-      //
-      // Two-sided clamp. `env.rows` is the VT's row count, which only
-      // matches `term.rows` once the `Resize` envelope has round-tripped
-      // to the PTY. Addressing a row past the bottom of xterm is exactly
-      // what scrolls the emulator, so the paint is bounded by
-      // `term.rows` from above too; the snapshot then shows the bottom
-      // of the VT instead of overflowing the canvas. `topSkipped` is how
-      // many leading VT rows that truncation drops — `cursor_row` indexes
-      // the full grid, so it has to shift by the same amount or it lands
-      // on the wrong line.
-      const termRows = Math.max(1, Number(term.rows) || 1);
-      const vtRows = Math.max(1, Number(env.rows) || termRows);
-      const visibleRows = Math.min(vtRows, termRows);
-      const topSkipped = vtRows - visibleRows;
-      // Prefer the v2 wire shape: one Vec entry per physical row, no
-      // merge. avt's `text()` collapses consecutive `wrapped=true`
-      // rows into one Vec slot, which loses the wrap-continuation tail
-      // once a TUI's clear-EOL (Claude Code repaints its wrap row with
-      // `\x1b[2K` before the next bullet) reshapes the merge window.
-      // `physical_rows` keeps each VT row as its own entry — including
-      // the row that the TUI just cleared — so the cursor can be
-      // indexed against an honest row count instead of an N-merged-into-1
-      // string. v1 envelopes (no `physical_rows`) default to an empty
-      // Vec, so the branch below falls through to the legacy `text`
-      // slice path automatically. Cursor row is the PHYSICAL index, so
-      // clamping against `physical.length` (when present) avoids a
-      // post-merge off-screen jump.
-      const usePhysical = Array.isArray(env.physical_rows) && env.physical_rows.length > 0;
-      const visible = usePhysical
-        ? env.physical_rows.slice(-visibleRows)
-        : env.text.slice(-visibleRows);
-      // A row wider than the canvas wraps, and a wrap on the LAST row
-      // scrolls the emulator — so truncate per row even though the row
-      // count above is already bounded.
-      const maxCols = Math.max(1, Number(term.cols) || 1);
-      // Repaint in place, one row at a time: absolute address + EL-2
-      // (erase entire line) + the row's text. `\x1b[2K` is what lets a
-      // blank snapshot row clear whatever the replay left there, without
-      // touching anything above row 1. Writing an empty string at a row
-      // address would only move the cursor, leaving stale cells behind.
-      // The legacy `text` path gets the same treatment — it was writing
-      // a joined blob from row 1 with no erase at all, so it relied on
-      // the reset this used to do and was just as destructive.
-      //
-      // Scrollback first, unconditionally. `env.text` is avt's
-      // Buffer::text() — the terminal's ENTIRE line history, not just
-      // the visible grid — so everything above the last `visibleRows`
-      // entries is real history the server already holds. Writing it
-      // scrolls xterm's buffer, so it lands ABOVE the visible area and
-      // can never touch the line the operator is typing on. This is
-      // what makes a reload show the session again instead of a
-      // 128-chunk slice of recent repaints (the byte-replay ring is
-      // bounded by chunk count, so its coverage shrinks as claude's
-      // repaint rate rises).
-      //
-      // The screen repaint below is the part that carries the typing
-      // risk, and it is gated separately. A snapshot's input row is the
-      // PTY state at capture time, so keystrokes still in flight are
-      // missing from it; repainting over the line being composed makes
-      // the text vanish. When the operator typed within the settle
-      // window we skip the repaint and let claude's own echo own that
-      // row — it repaints the input line on every keystroke, so it
-      // corrects itself. Skipping costs a cosmetically-perfect grid,
-      // which the history write has already approximated.
-      if (!historySeeded && Array.isArray(env.text) && env.text.length > visibleRows) {
-        const history = env.text.slice(0, env.text.length - visibleRows);
-        term.write(history.map(l => String(l).slice(0, maxCols)).join('\r\n') + '\r\n');
-        historySeeded = true;
-      }
-      // Only the repaint + cursor are gated. The `keep` flush and the
-      // scroll pin below must still run — those carry live frames the
-      // snapshot did not cover, and dropping them on this path would
-      // lose real output.
+      if (afterSeq < lastWrittenSeq) break;   // older than what we show
+      if (!rowsHaveContent(env.physical_rows)) break;
       if ((Date.now() - lastInputAtMs) < TYPING_SETTLE_MS) {
-        console.warn(
-          'warren: ScreenSnapshot grid repaint skipped — operator typed ' +
-          Math.round(TYPING_SETTLE_MS - (Date.now() - lastInputAtMs)) +
-          'ms ago; leaving the input line to claude\'s own repaint'
-        );
-      } else {
-        for (let i = 0; i < visible.length; i++) {
-          term.write(`\x1b[${i + 1};1H\x1b[2K${String(visible[i]).slice(0, maxCols)}`);
-        }
-        const effLen = Math.max(1, Math.min(visible.length, termRows));
-        const maxRow = Math.max(0, effLen - 1);
-        const r = Math.max(0, Math.min((env.cursor_row || 0) - topSkipped, maxRow)) + 1;
-        const c = Math.max(0, Math.min(env.cursor_col || 0, maxCols - 1)) + 1;
-        term.write(`\x1b[${r};${c}H`);
+        console.warn('warren: ScreenSnapshot grid repaint skipped — operator typed recently');
+        break;
       }
-      // Flush the surviving live frames IN ORDER. We rely on each
-      // `pendingFrame.data` already being a Uint8Array subview of the
-      // original binary message — its buffer is alive for the lifetime
-      // of the message, which `term.write` consumed synchronously.
-      for (const f of keep) {
-        term.write(bytesToUtf8(f.data));
-      }
-      // The absolute row addressing above leaves xterm's internal
-      // viewport wherever the replay left it. Pin to the bottom so the
-      // prompt lands in the wrap's visible area — without this the user
-      // sees the top of the screen and has to pan to find the prompt.
-      // This is a pin, not a clamp: the scrollback above stays
-      // reachable, which is the whole point of not resetting.
-      scrollXtermToBottom();
+      paintGrid(env);
+      lastWrittenSeq = afterSeq;
+      if (!userScrolledAwayFromBottom) term.write('', () => term.scrollToBottom());
       break;
+    }
   }
 }
 
@@ -1638,7 +1783,7 @@ function connectWs() {
   // server enforces the read-only contract even if a hostile client
   // bypasses the JS UI gates.
   const viewerQuery = viewerMode ? '?viewer=true' : '';
-  ws = new WebSocket(`${proto}//${location.host}/agent/${agentId}/claude/ws${viewerQuery}`);
+  const sock = ws = new WebSocket(`${proto}//${location.host}/agent/${agentId}/claude/ws${viewerQuery}`);
   ws.binaryType = 'arraybuffer';
 // rebuild on every (re)connect so any
   // incomplete bytes buffered by the prior socket's dying stream
@@ -1647,8 +1792,10 @@ function connectWs() {
   // `utf8Decoder` above.
   utf8Decoder = new TextDecoder('utf-8', { stream: true });
 
+  let firstMessage = true;
   ws.onopen = () => {
     wsBackoff = 500;
+    armSnapshotWait();
     // Don't flip `connected` to true on the WS handshake alone. The
     // server now holds the WS open indefinitely when no rabbit has
     // registered yet (so the browser doesn't reconnect-loop), but
@@ -1661,6 +1808,10 @@ function connectWs() {
   };
 
   ws.onmessage = (ev) => {
+    if (firstMessage) {
+      firstMessage = false;
+      startSnapshotTimer();
+    }
     if (!connected) {
       // First arrival from the server — by construction this means a
       // rabbit has registered and the actor is running, because the
@@ -1694,12 +1845,16 @@ function connectWs() {
     }
     try {
       applyMeta(JSON.parse(ev.data));
-    } catch (e) {}
+    } catch (e) {
+      console.error('warren: applyMeta failed', e);
+    }
   };
 
   ws.onclose = () => {
+    if (sock !== ws) return;   // superseded by a manual reconnect
     setConnected(false);
-    setTimeout(connectWs, wsBackoff);
+    clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(connectWs, wsBackoff);
     wsBackoff = Math.min(wsBackoff * 2, 15000);
   };
 
@@ -1715,6 +1870,7 @@ function connectWs() {
 // never combine with the first bytes of the fresh one (see
 // `connectWs`).
 let utf8Decoder = new TextDecoder('utf-8', { stream: true });
+const utf8Encoder = new TextEncoder();
 function bytesToUtf8(bytes) {
   return utf8Decoder.decode(bytes, { stream: true });
 }
@@ -1741,7 +1897,7 @@ document.querySelectorAll('button.action').forEach(btn => {
       // the server's `Cleared` envelope arrives on the meta bus.
       // The server fan-out remains the durable guarantee for
       // cross-tab consistency.
-      term.reset();
+      resetTerm();
       scrollXtermToBottom();
     }
 // the `/usage` scrape takes ~2s on the rabbit
@@ -1832,5 +1988,13 @@ function showActionToast(msg, kind = 'info') {
 // per-tab virtual cols.
 
 connectWs();
+// A phone that wakes up should not sit out the remaining reconnect backoff.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (ws && ws.readyState <= 1) return;   // CONNECTING or OPEN
+  clearTimeout(reconnectTimer);
+  wsBackoff = 500;
+  connectWs();
+});
 </script>
 {% endblock %}

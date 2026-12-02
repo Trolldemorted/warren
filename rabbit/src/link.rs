@@ -68,6 +68,11 @@ pub enum LinkCmd {
     /// serialized frame in the meta ring, then sends. The frame is replayed
     /// on the next WS attempt until warren sends `Ack{seq}` for it.
     SendMeta(Box<EnvelopeBody>),
+    /// Fire-and-forget meta event with `seq = 0`: not buffered in the
+    /// meta ring, never replayed after a reconnect, not acked or
+    /// persisted by warren. For screen snapshots, which are large and
+    /// only meaningful at the moment they are taken.
+    SendEphemeral(Box<EnvelopeBody>),
     /// Sent by the supervisor just before its outer loop exits so the link's
     /// `attempt()` issues `Message::Close` to warren and returns cleanly. The
     /// `Arc<AtomicBool>` `shutdown` flag is the backstop that breaks the
@@ -320,6 +325,15 @@ impl Link {
                                         };
                                         let frame = serde_json::to_string(&env)?;
                                         self.meta_ring.push(seq, frame.clone());
+                                        sink.send(Message::Text(frame)).await?;
+                                    }
+                                    LinkCmd::SendEphemeral(body) => {
+                                        let env = Envelope {
+                                            v: PROTOCOL_VERSION,
+                                            seq: 0,
+                                            body: *body,
+                                        };
+                                        let frame = serde_json::to_string(&env)?;
                                         sink.send(Message::Text(frame)).await?;
                                     }
                                     LinkCmd::Shutdown => {

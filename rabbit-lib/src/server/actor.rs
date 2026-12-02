@@ -326,6 +326,14 @@ async fn run_inner<T: WsTransport>(
                                         let _ = tx.send(outcome);
                                     }
                                 }
+                                // Screen snapshots are ephemeral (rabbit sends them
+                                // with seq 0, outside its meta ring): a full VT
+                                // history per page load must not become an event
+                                // row, nor advance the ack watermark.
+                                if matches!(&env.body, EnvelopeBody::ScreenSnapshot(_)) {
+                                    handle.publish_meta(env.body);
+                                    continue;
+                                }
                                 let payload_json = serde_json::to_value(&env).unwrap_or(serde_json::Value::Null);
                                 let kind = envelope_kind(&env.body).to_string();
                                 if matches!(&env.body, EnvelopeBody::Ack { .. }) {
