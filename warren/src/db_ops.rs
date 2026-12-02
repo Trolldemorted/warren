@@ -1142,6 +1142,30 @@ pub async fn set_next_fire_at(
     Ok(())
 }
 
+/// Re-arm after a run ends, using the row's CURRENT interval. If `next_fire_at` is
+/// no longer NULL (an edit or another path re-armed it during the run), keep that
+/// value and only record `last_fired_at`.
+pub async fn rearm_after_run(
+    db: &Db,
+    id: Uuid,
+    finished_at: chrono::DateTime<chrono::Utc>,
+    last_fired_at: chrono::DateTime<chrono::Utc>,
+) -> AppResult<()> {
+    let row = scheduled_prompt::Entity::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let next = row
+        .next_fire_at
+        .unwrap_or(finished_at + chrono::Duration::seconds(row.interval_seconds));
+    let mut am = row.into_active_model();
+    am.next_fire_at = Set(Some(next));
+    am.last_fired_at = Set(Some(last_fired_at));
+    am.updated_at = Set(chrono::Utc::now());
+    am.update(db).await?;
+    Ok(())
+}
+
 /// Advance `next_fire_at` WITHOUT touching `last_fired_at`.
 ///
 /// Every non-fire path (a skip, a stale-run sweep, a failed submit) used to

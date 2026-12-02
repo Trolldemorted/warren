@@ -59,6 +59,8 @@ One WebSocket per agent carries two multiplexed planes back to Warren from `rabb
 
 The wire protocol and the broker runtime live in `rabbit-lib/src/server/` behind three traits an embedder implements: `SessionStore` (event persistence), `AuthBackend` (admin + agent auth), `LogSink` (structured logging). See [`rabbit-lib/README.md`](rabbit-lib/README.md) for the embedding recipe.
 
+**Interrupt is a pause.** The Interrupt button sends Ctrl-C. Claude Code does not fire `Stop` on a user interrupt, so the agent stays `running`: the broker rejects prompts (409) and the scheduler skips the agent (`skipped_no_idle_agent`). It resumes when the operator types into the terminal and that turn ends, or on Restart.
+
 ## HTTP routes (skim)
 
 Mounted by `build_router` in `warren/src/main.rs`:

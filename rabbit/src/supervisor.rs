@@ -683,6 +683,7 @@ pub async fn run(config: Config) -> Result<()> {
                                                         .load(Ordering::Relaxed)
                                                         .saturating_sub(1),
                                                     solicited: true,
+                                                    no_process: true,
                                                     ..Default::default()
                                                 }
                                             }
@@ -690,11 +691,26 @@ pub async fn run(config: Config) -> Result<()> {
                                         // Frames still queued behind this
                                         // snapshot carry seq <= after_seq; the
                                         // browser drops them by seq. Never
-                                        // block the main loop on a full queue.
-                                        if let Err(e) = cmd_tx.try_send(LinkCmd::SendEphemeral(
-                                            Box::new(EnvelopeBody::ScreenSnapshot(body)),
-                                        )) {
-                                            log::warn!("snapshot reply dropped: {e}");
+                                        // block the main loop on a full queue:
+                                        // hand a full queue's send to a task
+                                        // instead of dropping the reply (the
+                                        // page would wait for its fallback).
+                                        let msg = LinkCmd::SendEphemeral(Box::new(
+                                            EnvelopeBody::ScreenSnapshot(body),
+                                        ));
+                                        match cmd_tx.try_send(msg) {
+                                            Ok(()) => {}
+                                            Err(tokio::sync::mpsc::error::TrySendError::Full(
+                                                msg,
+                                            )) => {
+                                                let tx = cmd_tx.clone();
+                                                tokio::spawn(async move {
+                                                    let _ = tx.send(msg).await;
+                                                });
+                                            }
+                                            Err(e) => {
+                                                log::warn!("snapshot reply dropped: {e}")
+                                            }
                                         }
                                     } else {
                                         log::debug!(
@@ -1128,6 +1144,13 @@ struct SpawnResult {
     next_seq: Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// The trust dialog only appears at startup; auto-accept is armed this long.
+const TRUST_WINDOW: Duration = Duration::from_secs(60);
+
+fn trust_window_open(elapsed: Duration) -> bool {
+    elapsed <= TRUST_WINDOW
+}
+
 /// Base for the claude-channel seq counter: microsecond-ish wall clock
 /// (`unix_millis * 1000`, ~1.8e15 today), below JS's 2^53 until ~2255,
 /// so the browser can compare seqs as plain numbers.
@@ -1249,6 +1272,7 @@ fn spawn_run_one(
         // `vt` is shared with the writer actor's resize callback via the
         // `Arc<Mutex<TermTracker>>` taken in the outer scope.
         let mut trust_watcher = auto_trust.then(|| crate::trust::TrustWatcher::new(3));
+        let spawned_at = Instant::now();
         loop {
             if shutdown_for_blocking.load(Ordering::SeqCst) {
                 graceful_pending = true;
@@ -1387,6 +1411,10 @@ fn spawn_run_one(
                         vt.set_last_seq(s);
                         s
                     };
+                    // The trust dialog only appears at startup; disarm afterwards.
+                    if trust_watcher.is_some() && !trust_window_open(spawned_at.elapsed()) {
+                        trust_watcher = None;
+                    }
                     if let Some(tw) = trust_watcher.as_mut() {
                         if let Some(resp) = tw.observe(&io_buf[..n]) {
                             log::info!("trust dialog detected; auto-accepting with Enter");
@@ -1705,7 +1733,9 @@ fn build_envelopes(ev: &ObserverEvent) -> Vec<EnvelopeBody> {
             text: ev
                 .raw
                 .as_ref()
-                .and_then(|r| r.get("text"))
+                // Claude Code's UserPromptSubmit field is `prompt`; keep `text`
+                // as a fallback.
+                .and_then(|r| r.get("prompt").or_else(|| r.get("text")))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
@@ -2177,7 +2207,10 @@ async fn run_context_scrape(
     // lock, so they describe the same moment. (This used to pair the
     // pre-modal grid with the post-scrape seq, which painted over
     // whatever claude printed or the operator typed during the scrape.)
-    let body = vt.lock().snapshot().into_body(TERM_CHAN_CLAUDE, false);
+    let mut body = vt.lock().snapshot().into_body(TERM_CHAN_CLAUDE, false);
+    // The page only repaints the grid for non-first snapshots, so history
+    // would be dead weight on the wire.
+    body.scrollback_rows.clear();
     if let Err(e) = cmd_tx
         .send(LinkCmd::SendEphemeral(Box::new(
             EnvelopeBody::ScreenSnapshot(body),
@@ -2313,6 +2346,7 @@ async fn dispatch_to_pty(
             std::mem::take(&mut out)
         }
         EnvelopeBody::Interrupt => {
+            // Interrupt = pause (agent stays `running`); see README "Live agent plane".
             // — preempt an in-flight scrape before
             // the Ctrl-C byte goes out. Order matters:
             //
@@ -2514,6 +2548,14 @@ impl<'a> std::io::Write for BufShim<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trust_window_closes_after_60s() {
+        assert!(super::trust_window_open(std::time::Duration::from_secs(5)));
+        assert!(!super::trust_window_open(std::time::Duration::from_secs(
+            61
+        )));
+    }
+
     use super::*;
     use crate::pty::ExitKind;
     use crate::respawn::CrashWindow;

@@ -761,6 +761,9 @@ fn err_page(e: AppError) -> Response {
         AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".into()),
         AppError::Forbidden => (StatusCode::FORBIDDEN, "forbidden".into()),
         AppError::BadRequest(m) => (StatusCode::BAD_REQUEST, m.clone()),
+        AppError::Conflict(m) => (StatusCode::CONFLICT, m.clone()),
+        AppError::BadGateway(m) => (StatusCode::BAD_GATEWAY, m.clone()),
+        AppError::RequestNotFound(..) => (StatusCode::NOT_FOUND, e.to_string()),
         // Name the real cause. A DB outage reached here before only as
         // "internal error", which is indistinguishable from a bug in warren.
         AppError::Db(_) => (

@@ -669,6 +669,7 @@ main.container-fluid > .alert { flex: 0 0 auto; }
     <div id="ctx-categories" class="small text-muted mb-2"></div>
     <div id="ctx-hint" class="small text-warning mb-2"></div>
     <h2 class="h6">Actions</h2>
+    <!-- Interrupt = pause: agent stays running until the operator types or Restart (see README, Live agent plane). -->
     <button class="btn btn-outline-warning action" data-action="interrupt">Interrupt</button>
     <button class="btn btn-outline-secondary action" data-action="clear">Clear</button>
     <button class="btn btn-outline-secondary action" data-action="compact">Compact</button>
@@ -972,7 +973,10 @@ let deferPaint = true;         // queued frames are not painted yet
 let pendingFrames = [];        // {seq, data}, arrival order
 let snapshotTimer = null;
 let lastWrittenSeq = 0;        // highest seq painted or covered by a snapshot
-let dupSinceMs = 0;
+let lastFreshMs = Date.now();  // last fresh frame painted / snapshot applied
+let dupCount = 0;              // duplicates seen since the last fresh frame
+let snapshotGen = 0;           // bumped per connection; stale seed callbacks bail
+let seedingSnapshot = false;   // first snapshot is being applied (async)
 // Wall-clock ms of the last keystroke this page forwarded to the PTY
 // (both the `term.onData` path and the on-screen keypad). A later,
 // in-place snapshot repaint is skipped inside the settle window: its
@@ -1001,23 +1005,28 @@ function queuePending(seq, data) {
   if (!deferPaint) paintFrame(seq, data);   // fallback timer already fired
 }
 function noteDuplicate() {
-  // Nothing but duplicates for 5 s means our watermark is ahead of the
-  // sender (wall clock stepped back across a rabbit restart). Reconnect:
-  // the next first snapshot resets the watermark.
-  const now = Date.now();
-  if (!dupSinceMs) dupSinceMs = now;
-  else if (now - dupSinceMs > 5000) { dupSinceMs = 0; try { ws.close(); } catch {} }
+  // Nothing but duplicates for 5 s (and plenty of them) means our watermark
+  // is ahead of the sender (wall clock stepped back across a rabbit
+  // restart). Reconnect: the next first snapshot resets the watermark.
+  dupCount++;
+  if (dupCount >= 50 && Date.now() - lastFreshMs > 5000) {
+    dupCount = 0;
+    lastFreshMs = Date.now();
+    try { ws.close(); } catch {}
+  }
 }
 function writeBinaryFrame(seq, data) {
   if (awaitingSnapshot) return queuePending(seq, data);
   if (seq <= lastWrittenSeq) return noteDuplicate();
-  dupSinceMs = 0;
+  dupCount = 0; lastFreshMs = Date.now();
   lastWrittenSeq = seq;
   term.write(bytesToUtf8(data));
   if (!userScrolledAwayFromBottom) scrollXtermToBottom();
   scheduleReveal();
 }
 function armSnapshotWait() {
+  snapshotGen++;
+  seedingSnapshot = false;
   awaitingSnapshot = true;
   deferPaint = true;
   pendingFrames = [];
@@ -1088,25 +1097,36 @@ function seedFromSnapshot(env) {
   paintGrid(env);
 }
 function finishSnapshotWait(env) {
+  if (seedingSnapshot) return;   // a seed is already in flight
   clearTimeout(snapshotTimer);
   snapshotTimer = null;
-  const frames = pendingFrames;
   const afterSeq = Number(env.after_seq || 0);
-  pendingFrames = [];
-  awaitingSnapshot = false;
-  deferPaint = false;
-  const blank = !rowsHaveContent(env.physical_rows) &&
-    !(Array.isArray(env.scrollback_rows) && env.scrollback_rows.length);
-  if (blank) {
-    // Nothing to rebuild from (no claude process right now): keep what
-    // the replay shows rather than wiping it.
-    for (const f of frames) paintFrame(f.seq, f.data);
-    return;
-  }
-  seedFromSnapshot(env);
-  lastWrittenSeq = afterSeq;
-  for (const f of frames) paintFrame(f.seq, f.data);   // only seq > afterSeq paint
-  term.write('', () => { term.scrollToBottom(); revealCursor(); });
+  const gen = snapshotGen;
+  // Stay in the waiting state (frames keep queueing in pendingFrames, never
+  // painted) until xterm has parsed every earlier queued write; only then is
+  // the reset in seedFromSnapshot safe and the queue complete.
+  seedingSnapshot = true;
+  deferPaint = true;
+  term.write('', () => {
+    if (gen !== snapshotGen) return;   // connection was replaced meanwhile
+    seedingSnapshot = false;
+    const frames = pendingFrames;
+    pendingFrames = [];
+    awaitingSnapshot = false;
+    deferPaint = false;
+    lastFreshMs = Date.now();
+    dupCount = 0;
+    if (env.no_process === true) {
+      // Nothing to rebuild from (no claude process right now): keep what
+      // the replay shows rather than wiping it.
+      for (const f of frames) paintFrame(f.seq, f.data);
+      return;
+    }
+    seedFromSnapshot(env);
+    lastWrittenSeq = afterSeq;
+    for (const f of frames) paintFrame(f.seq, f.data);   // only seq > afterSeq paint
+    term.write('', () => { term.scrollToBottom(); revealCursor(); });
+  });
 }
 
 // LatinIME backspace fix. Some Android soft keyboards (LatinIME on
@@ -1771,6 +1791,8 @@ function applyMeta(env) {
       }
       paintGrid(env);
       lastWrittenSeq = afterSeq;
+      lastFreshMs = Date.now();
+      dupCount = 0;
       if (!userScrolledAwayFromBottom) term.write('', () => term.scrollToBottom());
       break;
     }
@@ -1808,6 +1830,7 @@ function connectWs() {
   };
 
   ws.onmessage = (ev) => {
+    if (sock !== ws) return;   // superseded by a manual reconnect
     if (firstMessage) {
       firstMessage = false;
       startSnapshotTimer();
@@ -1858,7 +1881,7 @@ function connectWs() {
     wsBackoff = Math.min(wsBackoff * 2, 15000);
   };
 
-  ws.onerror = () => { try { ws.close(); } catch {} };
+  ws.onerror = () => { try { sock.close(); } catch {} };
 }
 
 // `stream: true`, every call decodes

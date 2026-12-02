@@ -6,7 +6,7 @@ pub mod text;
 pub mod transcript;
 
 use parking_lot::RwLock;
-use rabbit_lib::wire::UsageSnapshot;
+use rabbit_lib::wire::{UsageSnapshot, USAGE_SOURCE_CONTEXT_CHECK};
 use std::sync::OnceLock;
 
 /// cache of the most recent
@@ -59,7 +59,11 @@ pub fn record_usage(snap: UsageSnapshot) {
     if merged.ctx_categories.is_none() {
         merged.ctx_categories = g.ctx_categories.take();
     }
-    merged.ctx_scrape_incomplete |= g.ctx_scrape_incomplete;
+    // The flag must reflect the latest `/context` scrape: only a context-check
+    // snapshot may set it; any other (transcript) snapshot keeps the stored value.
+    if merged.source != USAGE_SOURCE_CONTEXT_CHECK {
+        merged.ctx_scrape_incomplete = g.ctx_scrape_incomplete;
+    }
     *g = merged;
 }
 

@@ -670,13 +670,29 @@ fn urlencode(s: &str) -> String {
         .collect()
 }
 
+/// Include the server's error body: `ureq`'s own Display for a non-2xx status
+/// drops it, and the body is where warren says what was wrong.
+fn describe_ureq_error(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(code, resp) => {
+            let body = resp.into_string().unwrap_or_default();
+            if body.trim().is_empty() {
+                format!("HTTP {code}")
+            } else {
+                format!("HTTP {code}: {}", body.trim())
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
 fn http_get(agent: &ureq::Agent, base: &str, token: &str, path: &str) -> Result<String, String> {
     let url = format!("{}{path}", base.trim_end_matches('/'));
     agent
         .get(&url)
         .set("Authorization", &format!("Bearer {token}"))
         .call()
-        .map_err(|e| format!("{e}"))
+        .map_err(describe_ureq_error)
         .and_then(|r| r.into_string().map_err(|e| format!("read body: {e}")))
 }
 
@@ -695,7 +711,7 @@ fn http_post(
         rb = rb.set("Content-Type", "application/json");
     }
     rb.send_string(body)
-        .map_err(|e| format!("{e}"))
+        .map_err(describe_ureq_error)
         .and_then(|r| r.into_string().map_err(|e| format!("read body: {e}")))
 }
 
@@ -712,7 +728,7 @@ fn http_put(
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json");
     rb.send_string(body)
-        .map_err(|e| format!("{e}"))
+        .map_err(describe_ureq_error)
         .and_then(|r| r.into_string().map_err(|e| format!("read body: {e}")))
 }
 
@@ -722,7 +738,7 @@ fn http_delete(agent: &ureq::Agent, base: &str, token: &str, path: &str) -> Resu
         .delete(&url)
         .set("Authorization", &format!("Bearer {token}"))
         .call()
-        .map_err(|e| format!("{e}"))
+        .map_err(describe_ureq_error)
         .and_then(|r| r.into_string().map_err(|e| format!("read body: {e}")))
 }
 
@@ -734,8 +750,7 @@ mod tests {
     //! 400 responses, but pushing the check to the CLI turns a
     //! silent-fail into a fast-fail with a useful error message and
     //! saves the round-trip.
-
-    use super::read_payload;
+    use super::{describe_ureq_error, read_payload};
 
     #[test]
     fn read_payload_rejects_missing_flags() {
@@ -777,5 +792,17 @@ mod tests {
         let s = read_payload(Some(&path.to_string_lossy().into_owned()), None).unwrap();
         assert_eq!(s, "from-file\n");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn describe_ureq_error_includes_body() {
+        let resp = ureq::Response::new(400, "Bad Request", "missing channel").unwrap();
+        let msg = describe_ureq_error(ureq::Error::Status(400, resp));
+        assert_eq!(msg, "HTTP 400: missing channel");
+        let resp = ureq::Response::new(502, "Bad Gateway", "").unwrap();
+        assert_eq!(
+            describe_ureq_error(ureq::Error::Status(502, resp)),
+            "HTTP 502"
+        );
     }
 }

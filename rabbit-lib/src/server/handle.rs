@@ -174,8 +174,14 @@ impl AgentHandle {
         {
             let mut g = self.state.lock().expect("state mutex poisoned");
             g.state = state;
-            g.session_id = session_id.clone();
-            g.claude_version = claude_version;
+            // Sticky when omitted: a State frame carries neither a version nor
+            // (always) a session id, and must not blank what Hello reported.
+            if session_id.is_some() {
+                g.session_id = session_id.clone();
+            }
+            if claude_version.is_some() {
+                g.claude_version = claude_version;
+            }
             // Only meaningful while blocked; sticky-cleared so a stale
             // classification can't outlive the state that justified it.
             if state == AgentState::ApiBlocked {
@@ -229,6 +235,12 @@ impl AgentHandle {
 
     pub fn subscribe_meta(&self) -> broadcast::Receiver<EnvelopeBody> {
         self.meta_tx.subscribe()
+    }
+
+    /// Drop the replay ring. Called when a rabbit (re)connects so frames from
+    /// a previous process are never replayed ahead of the new one's.
+    pub fn clear_term_ring(&self) {
+        self.term_ring.lock().expect("term_ring poisoned").clear();
     }
 
     pub fn replay_term(&self) -> Vec<TermFrame> {
@@ -653,6 +665,42 @@ mod tests {
             assert_eq!(w[1].seq, w[0].seq + 1);
             assert_eq!(w[1].chan, w[0].chan);
         }
+    }
+
+    #[test]
+    fn clear_term_ring_empties_replay() {
+        let h = AgentHandle::new(Uuid::nil());
+        for i in 1..=3u64 {
+            h.publish_term(TermFrame {
+                chan: TERM_CHAN_CLAUDE,
+                seq: i,
+                data: vec![i as u8],
+            });
+        }
+        assert_eq!(h.replay_term().len(), 3);
+        h.clear_term_ring();
+        assert!(h.replay_term().is_empty());
+    }
+
+    #[test]
+    fn update_state_keeps_error_type_and_sticky_version() {
+        let h = AgentHandle::new(Uuid::nil());
+        let mut snap = AgentStateSnapshot {
+            state: AgentState::ApiBlocked,
+            claude_version: Some("1.2.3".into()),
+            error_type: Some("rate_limit".into()),
+            ..Default::default()
+        };
+        h.update_state(snap.clone());
+        assert_eq!(h.snapshot().error_type.as_deref(), Some("rate_limit"));
+        snap.claude_version = None;
+        h.update_state(snap);
+        assert_eq!(h.snapshot().claude_version.as_deref(), Some("1.2.3"));
+        h.update_state(AgentStateSnapshot {
+            state: AgentState::Idle,
+            ..Default::default()
+        });
+        assert_eq!(h.snapshot().error_type, None);
     }
 
     /// A late-joining subscriber sees the bounded ring in the same

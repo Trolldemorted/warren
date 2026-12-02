@@ -521,46 +521,8 @@ fn parse_resets_text(s: &str) -> Option<DateTime<Utc>> {
 }
 
 fn parse_time_of_day(s: &str) -> Option<DateTime<Utc>> {
-    // "H:MM(am|pm)" — hour, colon, minute, then am/pm suffix.
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == 0 || i >= bytes.len() || bytes[i] != b':' {
-        return None;
-    }
-    let hour: u32 = s[..i].parse().ok()?;
-    i += 1; // skip ':'
-    let start_min = i;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == start_min {
-        return None;
-    }
-    let minute: u32 = s[start_min..i].parse().ok()?;
-    let ampm = s[i..].trim();
-    let hour_24 = match ampm {
-        "am" => {
-            if hour == 12 {
-                0
-            } else {
-                hour
-            }
-        }
-        "pm" => {
-            if hour == 12 {
-                12
-            } else {
-                hour + 12
-            }
-        }
-        _ => return None,
-    };
-    if hour_24 > 23 || minute > 59 {
-        return None;
-    }
+    // "H(am|pm)" or "H:MM(am|pm)" — minutes optional (session resets on the hour).
+    let (hour_24, minute) = parse_hour_minute_ampm(s)?;
 
     let now = Utc::now();
     let naive = now.date_naive().and_hms_opt(hour_24, minute, 0)?;
@@ -881,6 +843,18 @@ mod tests {
         let dt = parse_time_of_day("12:20pm").expect("parse 12:20pm");
         // 12:20pm == 12:20 in 24h. Sanity-check the hour.
         assert_eq!(dt.format("%H:%M").to_string(), "12:20");
+    }
+
+    #[test]
+    fn parses_time_of_day_without_minutes() {
+        let hm = |s: &str| parse_time_of_day(s).unwrap().format("%H:%M").to_string();
+        assert_eq!(hm("3pm"), "15:00");
+        assert_eq!(hm("3 pm"), "15:00");
+        assert_eq!(hm("11am"), "11:00");
+        assert_eq!(hm("12am"), "00:00");
+        assert_eq!(hm("12pm"), "12:00");
+        assert_eq!(hm("3:30pm"), "15:30");
+        assert!(parse_resets_text("3pm (UTC)").is_some());
     }
 
     #[test]

@@ -11,7 +11,11 @@ use std::time::Duration;
 use uuid::Uuid;
 
 const TICK_INTERVAL: Duration = Duration::from_secs(30);
-const USAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Rabbit runs `/usage` (0.5-3.5 s) and then `/context` (~2.7 s) serially, so
+/// the worst case is ~6.2 s before the second reply lands; 12 s leaves margin.
+/// `tick` spawns one task per claimed prompt, so waiting longer does not block
+/// other schedules.
+const USAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// How long to wait between nudges of the same agent.
 ///
@@ -417,49 +421,58 @@ pub async fn fire_prompt(
     // pay the visual disturbance of both modals when only one is
     // actually needed. Run row records `None` for the un-scraped
     // field, matching the "no scrape" sentinel.
-    let need_usage = prompt.weekly_safety_buffer_pct > 0 || prompt.session_safety_buffer_pct > 0;
+    let need_weekly = prompt.weekly_safety_buffer_pct > 0;
+    let need_session = prompt.session_safety_buffer_pct > 0;
+    let need_usage = need_weekly || need_session;
     let need_context = prompt
         .context_clear_threshold_tokens
         .map(|t| t > 0)
         .unwrap_or(false);
-    let (weekly_pct, session_pct, context_pct, ctx_used_tokens) =
-        match fetch_fresh_usage(&handle, USAGE_FETCH_TIMEOUT, need_usage, need_context).await {
-            Some(t) => t,
-            None => {
-                // Failed scrape (timeout / no envelope / disconnected
-                // rabbit) — block only when at least one threshold was
-                // configured. Skipping the run preserves the same
-                // "dependency on the scrape result" semantics the
-                // pre-split version had for the weekly/session
-                // thresholds.
-                if missing_scrape_blocks_prompt(need_usage, need_context) {
-                    // Name the guard that is blocking. `skipped_unsafe_scrape`
-                    // on its own is a dead end for an operator: with a
-                    // third-party model `/usage` renders nothing parseable, so
-                    // a configured safety buffer can make this fire on every
-                    // tick forever.
-                    log::warn!(
-                        "scheduler: scrape returned no usable data for prompt={} — blocking the \
+    let (weekly_pct, session_pct, context_pct, ctx_used_tokens) = match fetch_fresh_usage(
+        &handle,
+        USAGE_FETCH_TIMEOUT,
+        need_weekly,
+        need_session,
+        need_context,
+    )
+    .await
+    {
+        Some(t) => t,
+        None => {
+            // Failed scrape (timeout / no envelope / disconnected
+            // rabbit) — block only when at least one threshold was
+            // configured. Skipping the run preserves the same
+            // "dependency on the scrape result" semantics the
+            // pre-split version had for the weekly/session
+            // thresholds.
+            if missing_scrape_blocks_prompt(need_usage, need_context) {
+                // Name the guard that is blocking. `skipped_unsafe_scrape`
+                // on its own is a dead end for an operator: with a
+                // third-party model `/usage` renders nothing parseable, so
+                // a configured safety buffer can make this fire on every
+                // tick forever.
+                log::warn!(
+                    "scheduler: scrape returned no usable data for prompt={} — blocking the \
                          fire. weekly_buffer={} session_buffer={} context_threshold={:?}. \
                          A threshold that the provider never satisfies will skip every tick.",
-                        prompt.id,
-                        prompt.weekly_safety_buffer_pct,
-                        prompt.session_safety_buffer_pct,
-                        prompt.context_clear_threshold_tokens
-                    );
-                    skip(
-                        &state,
-                        &prompt,
-                        "skipped_unsafe_scrape",
-                        (None, None, None),
-                        now,
-                    )
-                    .await?;
-                    return Ok(());
-                }
-                (None, None, None, None)
+                    prompt.id,
+                    prompt.weekly_safety_buffer_pct,
+                    prompt.session_safety_buffer_pct,
+                    prompt.context_clear_threshold_tokens
+                );
+                skip(
+                    &state,
+                    &prompt,
+                    "skipped_unsafe_scrape",
+                    (None, None, None),
+                    now,
+                )
+                .await?;
+                return Ok(());
             }
-        };
+            (None, None, None, None)
+        }
+    };
     let weekly_i = weekly_pct.map(|x| x.round() as i32);
     let session_i = session_pct.map(|x| x.round() as i32);
     // round to whole percent the same way weekly /
@@ -556,7 +569,9 @@ pub async fn fire_prompt(
         }
     }
 
-    // (4) Submit to the chosen handle.
+    // (4) Submit to the chosen handle. Subscribe the observer's receiver FIRST so
+    // a fast StopHook cannot land before it is listening.
+    let observer_rx = handle.subscribe_meta();
     let prompt_id = Uuid::new_v4();
     let submit_result = handle
         .prompt_with_origin(&prompt.prompt_text, false, Uuid::nil())
@@ -606,7 +621,7 @@ pub async fn fire_prompt(
         run.id
     );
 
-    spawn_observation(state.clone(), handle, prompt, run.id, now);
+    spawn_observation(state.clone(), handle, prompt, run.id, now, observer_rx);
 
     Ok(())
 }
@@ -713,7 +728,8 @@ async fn skip(
 async fn fetch_fresh_usage(
     handle: &AgentHandle,
     timeout_d: Duration,
-    need_usage: bool,
+    need_weekly: bool,
+    need_session: bool,
     need_context: bool,
 ) -> Option<(Option<f64>, Option<f64>, Option<f64>, Option<u64>)> {
     // Send the envelopes FIRST, then subscribe, so we cannot latch onto
@@ -724,6 +740,7 @@ async fn fetch_fresh_usage(
     // indistinguishable from a scrape reply by shape. The merge loop
     // below therefore filters on `UsageSnapshot::source` as well — see
     // `UsageAccum`.
+    let need_usage = need_weekly || need_session;
     if need_usage {
         if let Err(e) = handle.usage_check().await {
             log::error!("scheduler: usage_check send failed: {e:?}");
@@ -771,7 +788,7 @@ async fn fetch_fresh_usage(
     // field only from the source that actually measured it.
     let mut logged_any = false;
     let result = tokio::time::timeout(timeout_d, async {
-        let mut acc = UsageAccum::new(need_usage, need_context);
+        let mut acc = UsageAccum::new(need_weekly, need_session, need_context);
         loop {
             match rx.recv().await {
                 Ok(EnvelopeBody::Usage(snap)) => {
@@ -826,7 +843,8 @@ async fn fetch_fresh_usage(
         }
     };
     let (weekly_pct, session_pct, ctx_used_pct, ctx_used_tokens) = tup;
-    if !usage_collected(need_usage, weekly_pct) || !context_collected(need_context, ctx_used_tokens)
+    if !usage_collected(need_weekly, need_session, weekly_pct, session_pct)
+        || !context_collected(need_context, ctx_used_tokens)
     {
         log::warn!(
             "scheduler: usage scrape closed without the required field \
@@ -839,8 +857,21 @@ async fn fetch_fresh_usage(
     Some((weekly_pct, session_pct, ctx_used_pct, ctx_used_tokens))
 }
 
-fn usage_collected(need_usage: bool, weekly_pct: Option<f64>) -> bool {
-    !need_usage || weekly_pct.is_some()
+/// Weekly takes precedence (session fails open when both are configured, as
+/// before); a session-only buffer requires the session figure instead.
+fn usage_collected(
+    need_weekly: bool,
+    need_session: bool,
+    weekly_pct: Option<f64>,
+    session_pct: Option<f64>,
+) -> bool {
+    if need_weekly {
+        weekly_pct.is_some()
+    } else if need_session {
+        session_pct.is_some()
+    } else {
+        true
+    }
 }
 
 fn context_collected(need_context: bool, ctx_used_tokens: Option<u64>) -> bool {
@@ -859,7 +890,8 @@ fn context_collected(need_context: bool, ctx_used_tokens: Option<u64>) -> bool {
 /// parsed from the transcript and its `ctx_*` are back-filled from the
 /// previous scrape.
 struct UsageAccum {
-    need_usage: bool,
+    need_weekly: bool,
+    need_session: bool,
     need_context: bool,
     weekly_pct: Option<f64>,
     session_pct: Option<f64>,
@@ -868,9 +900,10 @@ struct UsageAccum {
 }
 
 impl UsageAccum {
-    fn new(need_usage: bool, need_context: bool) -> Self {
+    fn new(need_weekly: bool, need_session: bool, need_context: bool) -> Self {
         Self {
-            need_usage,
+            need_weekly,
+            need_session,
             need_context,
             weekly_pct: None,
             session_pct: None,
@@ -899,8 +932,12 @@ impl UsageAccum {
     }
 
     fn satisfied(&self) -> bool {
-        usage_collected(self.need_usage, self.weekly_pct)
-            && context_collected(self.need_context, self.ctx_used_tokens)
+        usage_collected(
+            self.need_weekly,
+            self.need_session,
+            self.weekly_pct,
+            self.session_pct,
+        ) && context_collected(self.need_context, self.ctx_used_tokens)
     }
 
     fn into_tuple(self) -> (Option<f64>, Option<f64>, Option<f64>, Option<u64>) {
@@ -946,9 +983,8 @@ async fn finalize_and_rearm(
     if let Err(e) = db_ops::mark_scheduled_prompt_finished(&state.db, prompt.id, now).await {
         log::error!("scheduler: mark finished failed: {e:?}");
     }
-    let next = now + chrono::Duration::seconds(prompt.interval_seconds);
-    if let Err(e) = db_ops::set_next_fire_at(&state.db, prompt.id, next, fired_at).await {
-        log::error!("scheduler: set_next_fire_at failed: {e:?}");
+    if let Err(e) = db_ops::rearm_after_run(&state.db, prompt.id, now, fired_at).await {
+        log::error!("scheduler: rearm_after_run failed: {e:?}");
     }
 }
 
@@ -1107,9 +1143,10 @@ fn spawn_observation(
     prompt: scheduled_prompt::Model,
     run_id: Uuid,
     fired_at: chrono::DateTime<chrono::Utc>,
+    rx: tokio::sync::broadcast::Receiver<EnvelopeBody>,
 ) {
     tokio::spawn(async move {
-        observe(state, handle, prompt, run_id, fired_at).await;
+        observe(state, handle, prompt, run_id, fired_at, rx).await;
     });
 }
 
@@ -1119,8 +1156,8 @@ async fn observe(
     prompt: scheduled_prompt::Model,
     run_id: Uuid,
     fired_at: chrono::DateTime<chrono::Utc>,
+    mut rx: tokio::sync::broadcast::Receiver<EnvelopeBody>,
 ) {
-    let mut rx = handle.subscribe_meta();
     let deadline = tokio::time::sleep(OBSERVATION_HARD_DEADLINE);
     tokio::pin!(deadline);
 
@@ -1136,9 +1173,8 @@ async fn observe(
                     if let Err(e) = db_ops::mark_scheduled_prompt_finished(&state.db, prompt.id, now).await {
                         log::error!("scheduler: mark finished failed: {e:?}");
                     }
-                    let next = now + chrono::Duration::seconds(prompt.interval_seconds);
-                    if let Err(e) = db_ops::set_next_fire_at(&state.db, prompt.id, next, fired_at).await {
-                        log::error!("scheduler: set_next_fire_at failed: {e:?}");
+                    if let Err(e) = db_ops::rearm_after_run(&state.db, prompt.id, now, fired_at).await {
+                        log::error!("scheduler: rearm_after_run failed: {e:?}");
                     }
                     log::info!(
                         "scheduler: completed prompt={} run={} outcome={}",
@@ -1188,6 +1224,7 @@ async fn observe(
                         prompt.id,
                         run_id
                     );
+                    return;
                 }
                 Ok(EnvelopeBody::NeedsInput { reason, .. }) => {
                     if let Err(e) = handle.interrupt().await {
@@ -1207,9 +1244,8 @@ async fn observe(
                     if let Err(e) = db_ops::mark_scheduled_prompt_finished(&state.db, prompt.id, now).await {
                         log::error!("scheduler: mark finished failed: {e:?}");
                     }
-                    let next = now + chrono::Duration::seconds(prompt.interval_seconds);
-                    if let Err(e) = db_ops::set_next_fire_at(&state.db, prompt.id, next, fired_at).await {
-                        log::error!("scheduler: set_next_fire_at failed: {e:?}");
+                    if let Err(e) = db_ops::rearm_after_run(&state.db, prompt.id, now, fired_at).await {
+                        log::error!("scheduler: rearm_after_run failed: {e:?}");
                     }
                     log::info!(
                         "scheduler: needs_input_canceled prompt={} run={} reason={}",
@@ -1520,7 +1556,7 @@ mod tests {
     /// `/context` we had just fired was never waited for.
     #[test]
     fn stale_transcript_ctx_is_not_accepted_as_the_scrape_result() {
-        let mut acc = UsageAccum::new(false, true);
+        let mut acc = UsageAccum::new(false, false, true);
         acc.absorb(&UsageSnapshot {
             source: rabbit_lib::wire::USAGE_SOURCE_TRANSCRIPT.to_string(),
             ctx_used_tokens: Some(12_000),
@@ -1544,7 +1580,7 @@ mod tests {
     /// the usage scrape landed — which is the exact failure being fixed.
     #[test]
     fn usage_reply_never_substitutes_for_the_context_scrape() {
-        let mut acc = UsageAccum::new(true, true);
+        let mut acc = UsageAccum::new(true, false, true);
         acc.absorb(&UsageSnapshot {
             source: rabbit_lib::wire::USAGE_SOURCE_USAGE_CHECK.to_string(),
             weekly_pct: Some(42.0),
@@ -1564,7 +1600,7 @@ mod tests {
     /// `/context` means the prompt is SKIPPED, never fired undecided.
     #[test]
     fn context_only_schedule_blocks_until_its_own_reply_lands() {
-        let mut acc = UsageAccum::new(false, true);
+        let mut acc = UsageAccum::new(false, false, true);
         for src in [
             rabbit_lib::wire::USAGE_SOURCE_TRANSCRIPT,
             rabbit_lib::wire::USAGE_SOURCE_USAGE_CHECK,
@@ -1592,7 +1628,7 @@ mod tests {
     /// The real reply must still satisfy the need.
     #[test]
     fn context_check_reply_satisfies_the_context_need() {
-        let mut acc = UsageAccum::new(false, true);
+        let mut acc = UsageAccum::new(false, false, true);
         acc.absorb(&UsageSnapshot {
             source: rabbit_lib::wire::USAGE_SOURCE_CONTEXT_CHECK.to_string(),
             ctx_used_tokens: Some(12_000),
@@ -1607,7 +1643,7 @@ mod tests {
     /// must win even when the stale one arrives first.
     #[test]
     fn fresh_reply_wins_when_a_stale_envelope_arrives_first() {
-        let mut acc = UsageAccum::new(true, true);
+        let mut acc = UsageAccum::new(true, false, true);
         acc.absorb(&UsageSnapshot {
             source: rabbit_lib::wire::USAGE_SOURCE_TRANSCRIPT.to_string(),
             weekly_pct: Some(11.0),
@@ -1648,7 +1684,7 @@ mod tests {
     /// authoritative ones from `usage_check`.
     #[test]
     fn context_check_reply_cannot_overwrite_fresh_limits() {
-        let mut acc = UsageAccum::new(true, false);
+        let mut acc = UsageAccum::new(true, false, false);
         acc.absorb(&UsageSnapshot {
             source: rabbit_lib::wire::USAGE_SOURCE_USAGE_CHECK.to_string(),
             weekly_pct: Some(42.0),
@@ -1666,9 +1702,15 @@ mod tests {
     /// must not be blocked.
     #[test]
     fn no_thresholds_needs_nothing() {
-        let acc = UsageAccum::new(false, false);
+        let acc = UsageAccum::new(false, false, false);
         assert!(acc.satisfied(), "no thresholds means nothing to wait for");
-        assert!(usage_collected(false, None));
+        assert!(usage_collected(false, false, None, None));
+        // session-only buffer needs only the session figure
+        assert!(usage_collected(false, true, None, Some(10.0)));
+        assert!(!usage_collected(false, true, Some(10.0), None));
+        // weekly buffer needs the weekly figure
+        assert!(!usage_collected(true, false, None, Some(10.0)));
+        assert!(usage_collected(true, true, Some(10.0), None));
         assert!(context_collected(false, None));
     }
 
@@ -1771,6 +1813,7 @@ mod tests {
             .unwrap();
         let fired_at = chrono::Utc::now();
 
+        let observer_rx = handle.subscribe_meta();
         let observer_state = test_state.clone();
         let observer = tokio::spawn(async move {
             observe(
@@ -1779,12 +1822,13 @@ mod tests {
                 prompt_after_insert,
                 run_id,
                 fired_at,
+                observer_rx,
             )
             .await;
         });
 
-        // observe() subscribes on its first line; give it a moment
-        // before publishing so the broadcast reaches its receiver.
+        // The receiver was subscribed before spawning; the short sleep just
+        // lets the observer task start polling.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         // Publish a StopHook with a *different* prompt_id — the

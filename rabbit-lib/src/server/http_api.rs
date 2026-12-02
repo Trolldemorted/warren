@@ -305,6 +305,8 @@ impl ServerState {
         Ok(Box::pin(async_stream::stream! {
             loop {
                 match meta_rx.recv().await {
+                    // Screen snapshots are terminal-page plumbing, not events.
+                    Ok(EnvelopeBody::ScreenSnapshot(_)) => continue,
                     Ok(body) => yield Ok::<EnvelopeBody, ServerError>(body),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -339,6 +341,7 @@ impl ServerState {
                 tokio::select! {
                     biased;
                     ev = meta_rx.recv() => match ev {
+                        Ok(EnvelopeBody::ScreenSnapshot(_)) => continue,
                         Ok(body) => {
                             let json = serde_json::to_string(&body).unwrap_or_default();
                             let chunk = format!("data: {json}\n\n");

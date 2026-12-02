@@ -325,13 +325,35 @@ async fn claude_events_stream(
             match chunk {
                 Ok(bytes) => {
                     let text = String::from_utf8_lossy(&bytes).into_owned();
-                    yield Ok::<Event, Infallible>(Event::default().data(text));
+                    let ev = match parse_sse_chunk(&text) {
+                        SseChunk::Data(d) => Event::default().data(d),
+                        SseChunk::Comment(c) => Event::default().comment(c),
+                    };
+                    yield Ok::<Event, Infallible>(ev);
                 }
                 Err(_e) => break,
             }
         }
     };
     Ok(Sse::new(event_stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+/// One chunk of the lib's pre-framed SSE byte stream, unwrapped so `Sse`
+/// (which frames events itself) does not frame it a second time.
+#[derive(Debug, PartialEq, Eq)]
+enum SseChunk {
+    Data(String),
+    Comment(String),
+}
+
+/// The lib emits `data: {json}\n\n` events and `: keepalive\n\n` comments.
+fn parse_sse_chunk(chunk: &str) -> SseChunk {
+    let body = chunk.trim_end_matches('\n');
+    if let Some(c) = body.strip_prefix(':') {
+        SseChunk::Comment(c.trim_start().to_string())
+    } else {
+        SseChunk::Data(body.strip_prefix("data: ").unwrap_or(body).to_string())
+    }
 }
 
 // ----- ServerError → IntoResponse -----
@@ -427,5 +449,22 @@ impl IntoResponse for AxumServerError {
                     .into_response()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_sse_chunk, SseChunk};
+
+    #[test]
+    fn sse_chunks_are_unwrapped_once() {
+        assert_eq!(
+            parse_sse_chunk("data: {\"a\":1}\n\n"),
+            SseChunk::Data("{\"a\":1}".into())
+        );
+        assert_eq!(
+            parse_sse_chunk(": keepalive\n\n"),
+            SseChunk::Comment("keepalive".into())
+        );
     }
 }

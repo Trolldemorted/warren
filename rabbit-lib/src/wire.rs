@@ -303,6 +303,10 @@ pub struct ScreenSnapshotBody {
     /// unsolicited repaint (e.g. after a `/context` scrape). Solicited
     /// snapshots are delivered only to the socket that asked.
     pub solicited: bool,
+    /// No claude process is running, so this reply is an empty placeholder;
+    /// the browser keeps its replay instead of seeding from it.
+    #[serde(default)]
+    pub no_process: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

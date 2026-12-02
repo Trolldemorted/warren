@@ -99,8 +99,9 @@ pub enum WriteCmd {
         /// `scrape_incomplete = true`.
         outcome: oneshot::Sender<SequenceOutcome>,
     },
-    /// Explicit-cancel command. Sets the cancellation flag
-    /// (equivalent to [`WriterHandle::cancel`]). The actor picks
+    /// Explicit-cancel command. Mid-sequence (inter-item sleep) it sets the
+    /// cancellation flag to abort the running sequence; processed at top
+    /// level it CLEARS the flag (all earlier work is already done). The actor picks
     /// it up during a Sequence's inter-item sleep via the
     /// `select!` and uses it to break the wait early — so a
     /// `WriteCmd::Cancel` queued mid-sleep wakes the actor
@@ -175,17 +176,18 @@ impl WriterHandle {
 
     /// Flip the cancellation flag (synchronous, immediate). Any
     /// in-flight Sequence's next-step check sees this and aborts
-    /// within `inter_item_delay` of the current step. The caller
-    /// is responsible for clearing the flag with
-    /// [`WriterHandle::clear_cancel`] once the preempted scrape
-    /// has unwound, so a fresh scrape can run unimpeded.
+    /// within `inter_item_delay` of the current step. The flag only
+    /// aborts work submitted BEFORE the cancel: the aborted sequence
+    /// clears it, and the queued `WriteCmd::Cancel` (always follow this
+    /// with [`WriterHandle::cancel_via_queue`]) clears it when processed
+    /// at top level, so later sequences are not poisoned.
     pub fn cancel(&self) {
         self.cancel_flag.store(true, Ordering::SeqCst);
     }
 
     /// Submit a `WriteCmd::Cancel` to the FIFO. Equivalent to
-    /// [`WriterHandle::cancel`] in terms of effect (sets the
-    /// flag), but goes through the mpsc so it ALSO wakes any
+    /// [`WriterHandle::cancel`] in terms of effect (aborts an
+    /// in-flight sequence; clears the flag once consumed), but goes through the mpsc so it ALSO wakes any
     /// in-flight Sequence's inter-item sleep within a few
     /// milliseconds instead of waiting out the full delay.
     /// Use this when sub-step-latency preemption matters.
@@ -193,8 +195,8 @@ impl WriterHandle {
         let _ = self.tx.send(WriteCmd::Cancel).await;
     }
 
-    /// Clear the cancellation flag. Call after the scrape (or
-    /// any operation that may have been preempted) completes.
+    /// Clear the cancellation flag manually. The actor normally does this
+    /// itself once a cancel is consumed; mainly useful in tests.
     pub fn clear_cancel(&self) {
         self.cancel_flag.store(false, Ordering::SeqCst);
     }
@@ -360,9 +362,15 @@ pub fn spawn_pty_writer(
                         SequenceOutcome::Completed
                     };
                     let _ = outcome.send(result);
+                    if aborted {
+                        // The cancel has been consumed by this sequence.
+                        cancel_for_actor.store(false, Ordering::SeqCst);
+                    }
                 }
                 WriteCmd::Cancel => {
-                    cancel_for_actor.store(true, Ordering::SeqCst);
+                    // Top-level Cancel: everything submitted before it has
+                    // already run or been aborted, so the cancel is spent.
+                    cancel_for_actor.store(false, Ordering::SeqCst);
                 }
                 WriteCmd::Resize { cols, rows } => {
                     // The closure covers both `pty.resize` (kernel
@@ -423,9 +431,12 @@ pub fn spawn_pty_writer(
                             SequenceOutcome::Completed
                         };
                         let _ = outcome.send(result);
+                        if aborted {
+                            cancel_for_actor.store(false, Ordering::SeqCst);
+                        }
                     }
                     WriteCmd::Cancel => {
-                        cancel_for_actor.store(true, Ordering::SeqCst);
+                        cancel_for_actor.store(false, Ordering::SeqCst);
                     }
                     WriteCmd::Resize { cols, rows } => {
                         // Same path as the outer arm — invoke the
@@ -521,6 +532,41 @@ mod tests {
         h.cancel_flag.store(true, Ordering::SeqCst);
         h.clear_cancel();
         assert!(!h.cancel_flag.load(Ordering::SeqCst));
+    }
+
+    /// A cancel with nothing in flight must not poison later sequences.
+    #[tokio::test]
+    async fn cancel_does_not_poison_later_sequences() {
+        let (w, _sink) = shared_buf();
+        let writer: Box<dyn Write + Send> = Box::new(w);
+        let h = spawn_pty_writer(writer, None);
+        h.cancel();
+        h.cancel_via_queue().await;
+        let rx = h
+            .sequence(vec![b"a".to_vec(), b"b".to_vec()], Duration::from_millis(5))
+            .await;
+        assert_eq!(rx.await.expect("oneshot"), SequenceOutcome::Completed);
+    }
+
+    /// A cancel aborts the in-flight sequence and is then consumed.
+    #[tokio::test]
+    async fn cancel_aborts_in_flight_sequence_then_clears() {
+        let (w, _sink) = shared_buf();
+        let writer: Box<dyn Write + Send> = Box::new(w);
+        let h = spawn_pty_writer(writer, None);
+        let items: Vec<Vec<u8>> = (0..3).map(|i| vec![b'a' + i]).collect();
+        let rx = h.sequence(items, Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        h.cancel();
+        h.cancel_via_queue().await;
+        match rx.await.expect("oneshot") {
+            SequenceOutcome::AbortedBeforeStep(_) => {}
+            other => panic!("expected AbortedBeforeStep, got {other:?}"),
+        }
+        let rx = h
+            .sequence(vec![b"x".to_vec(), b"y".to_vec()], Duration::from_millis(5))
+            .await;
+        assert_eq!(rx.await.expect("oneshot"), SequenceOutcome::Completed);
     }
 
     /// #1: heterogeneous submissions

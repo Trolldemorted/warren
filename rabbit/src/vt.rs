@@ -29,10 +29,6 @@ pub struct ScreenSnapshot {
     pub cursor_col: u16,
     pub cursor_row: u16,
     pub cursor_visible: bool,
-    /// Merged view: avt `Buffer::text()` collapses consecutive
-    /// `wrapped=true` rows into one Vec slot. Kept for backwards
-    /// compat with the v1 wire shape and as a fallback.
-    pub text: Vec<String>,
     /// Per-visible-row view: one Vec entry per physical row, no merge.
     /// `vt.view()` skips scrollback and yields each `wrapped` row as
     /// its own entry, so the browser's per-row apply can place each
@@ -72,6 +68,7 @@ impl ScreenSnapshot {
             scrollback_rows: self.scrollback_rows,
             alt_screen: self.alt_screen,
             solicited,
+            no_process: false,
         }
     }
 }
@@ -165,6 +162,13 @@ impl TermTracker {
         d.contains("\x1b[?1047h") && !d.contains("\x1b[?1047l")
     }
 
+    /// Merged history (avt `Buffer::text()`); tests only, the snapshot no
+    /// longer carries it.
+    #[cfg(test)]
+    pub fn text(&self) -> Vec<String> {
+        self.vt.text()
+    }
+
     /// Current screen + cursor as an owned snapshot for a late joiner.
     pub fn snapshot(&self) -> ScreenSnapshot {
         let cursor = self.vt.cursor();
@@ -196,7 +200,6 @@ impl TermTracker {
             cursor_col: cursor.col as u16,
             cursor_row: cursor.row as u16,
             cursor_visible: cursor.visible,
-            text: self.vt.text(),
             physical_rows,
             after_seq: self.last_seq,
             scrollback_rows,
@@ -241,7 +244,7 @@ mod tests {
         let s = t.snapshot();
         assert!(s.alt_screen);
         assert!(s.physical_rows[0].starts_with("full"));
-        assert!(!s.text.iter().any(|l| l.contains("full")));
+        assert!(!t.text().iter().any(|l| l.contains("full")));
         assert_eq!(s.scrollback_rows, vec!["primary".to_string()]);
         t.feed(b"\x1b[?1049l");
         assert!(!t.snapshot().alt_screen);
@@ -262,8 +265,8 @@ mod tests {
         let snap = t.snapshot();
         assert_eq!(snap.cols, 20);
         assert_eq!(snap.rows, 5);
-        assert_eq!(snap.text[0].trim_end(), "hello");
-        assert_eq!(snap.text[1].trim_end(), "world");
+        assert_eq!(t.text()[0].trim_end(), "hello");
+        assert_eq!(t.text()[1].trim_end(), "world");
         // Cursor sits just past "world" on the second row.
         assert_eq!(snap.cursor_row, 1);
         assert_eq!(snap.cursor_col, 5);
@@ -277,9 +280,9 @@ mod tests {
         let mut t = TermTracker::new(10, 2, 100);
         t.feed(&[0xC3]);
         // Nothing decodable yet; the byte is buffered, screen still blank.
-        assert_eq!(t.snapshot().text[0].trim_end(), "");
+        assert_eq!(t.text()[0].trim_end(), "");
         t.feed(&[0xA9]);
-        assert_eq!(t.snapshot().text[0].trim_end(), "é");
+        assert_eq!(t.text()[0].trim_end(), "é");
     }
 
     #[test]
@@ -290,7 +293,7 @@ mod tests {
         for b in &bytes {
             t.feed(&[*b]);
         }
-        assert_eq!(t.snapshot().text[0].trim_end(), "😀");
+        assert_eq!(t.text()[0].trim_end(), "😀");
     }
 
     #[test]
@@ -300,7 +303,7 @@ mod tests {
         // ESC[2J clears the screen, ESC[H homes the cursor.
         t.feed(b"\x1b[2J\x1b[Hhi");
         let snap = t.snapshot();
-        assert_eq!(snap.text[0].trim_end(), "hi");
+        assert_eq!(t.text()[0].trim_end(), "hi");
         assert_eq!(snap.cursor_row, 0);
         assert_eq!(snap.cursor_col, 2);
     }
@@ -311,7 +314,7 @@ mod tests {
         // 0xFF is never valid in UTF-8; the tracker must replace-and-continue,
         // not panic or stall, and still render the trailing valid text.
         t.feed(&[b'a', 0xFF, b'b']);
-        let text = t.snapshot().text[0].clone();
+        let text = t.text()[0].clone();
         assert!(text.starts_with('a'), "got {text:?}");
         assert!(text.contains('b'), "trailing valid byte lost: {text:?}");
     }
@@ -350,13 +353,13 @@ mod tests {
         // 10 printed lines + 1 trailing empty line, regardless of the
         // 3-row viewport. The visible viewport is the last `rows` entries.
         assert_eq!(
-            snap.text.len(),
+            t.text().len(),
             11,
             "avt text() should include scrollback; got {} entries",
-            snap.text.len()
+            t.text().len()
         );
         // Visible-only slice matches what the browser should paint.
-        let visible = &snap.text[snap.text.len() - snap.rows as usize..];
+        let visible = &t.text()[t.text().len() - snap.rows as usize..];
         assert_eq!(visible[0].trim_end(), "line 8");
         assert_eq!(visible[1].trim_end(), "line 9");
         assert_eq!(visible[2].trim_end(), "");
@@ -387,7 +390,7 @@ mod tests {
         );
         // No wrap → each visible row is its own logical line; the merged
         // `text` slice and `physical_rows` should agree on content.
-        let visible_text = &snap.text[snap.text.len() - snap.rows as usize..];
+        let visible_text = &t.text()[t.text().len() - snap.rows as usize..];
         for (i, row) in snap.physical_rows.iter().enumerate() {
             assert_eq!(
                 row.trim_end(),

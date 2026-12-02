@@ -177,6 +177,11 @@ async fn run_inner<T: WsTransport>(
     .ok();
     seq += 1;
 
+    // Drop the previous connection's replay frames. After a rabbit restart
+    // they belong to an older process (and, with a stepped-back clock, could
+    // carry higher seqs than the new one's). After a mere link flap the same
+    // rabbit re-sends its own replay buffer on reconnect, which refills this.
+    handle.clear_term_ring();
     handle.update_state(AgentStateSnapshot {
         state: hello.state,
         session_id: hello.session_id.clone(),
@@ -302,12 +307,29 @@ async fn run_inner<T: WsTransport>(
                                         // State updates don't carry a fresh term_size;
                                         // leave it None so `update_state` keeps the
                                         // cached value sticky.
-                                        term_size: None, error_type: None,});
+                                        term_size: None,
+                                        error_type: s.error_type.clone(),
+                                    });
                                 }
                                 if let EnvelopeBody::PromptEcho(pe) = &env.body {
                                     started_at.insert(pe.prompt_id, Utc::now());
                                 }
+                                if let EnvelopeBody::StopFailure { error_message, .. } = &env.body {
+                                    // The turn ended without a Stop hook: resolve the
+                                    // oldest waiting prompt with an error.
+                                    pending.retain(|(_, tx)| !tx.is_closed());
+                                    if let Some((id, tx)) = pending.pop_front() {
+                                        let _ = tx.send(TurnOutcomeMsg {
+                                            prompt_id: id,
+                                            started_at: started_at.remove(&id).unwrap_or_else(Utc::now),
+                                            ended_at: Utc::now(),
+                                            usage: None,
+                                            error: Some(error_message.clone()),
+                                        });
+                                    }
+                                }
                                 if let EnvelopeBody::StopHook { prompt_id, usage, error } = &env.body {
+                                    pending.retain(|(_, tx)| !tx.is_closed());
                                     let actual_id = pending
                                         .front()
                                         .map(|(id, _)| *id)
@@ -544,7 +566,9 @@ async fn dispatch<T: WsTransport>(
                 }
                 return Ok(());
             }
-            // Bounded queue: only `wait=true` callers enter `pending`.
+            // Bounded queue: only `wait=true` callers enter `pending`. Drop
+            // entries whose receiver is gone first (a caller that timed out).
+            pending.retain(|(_, tx)| !tx.is_closed());
             if wait && pending.len() >= PENDING_CAP {
                 handle.publish_meta(EnvelopeBody::PromptRejected {
                     id,
@@ -607,6 +631,19 @@ async fn dispatch<T: WsTransport>(
                 .await?;
         }
         Command::Interrupt => {
+            // An interrupted turn fires no Stop hook; resolve the oldest
+            // waiting prompt so later replies are not shifted by one turn.
+            pending.retain(|(_, tx)| !tx.is_closed());
+            if let Some((id, tx)) = pending.pop_front() {
+                let now = Utc::now();
+                let _ = tx.send(TurnOutcomeMsg {
+                    prompt_id: id,
+                    started_at: started_at.remove(&id).unwrap_or(now),
+                    ended_at: now,
+                    usage: None,
+                    error: Some("interrupted".into()),
+                });
+            }
             let env = Envelope {
                 v: PROTOCOL_VERSION,
                 seq: 0,
@@ -1076,6 +1113,85 @@ mod tests {
         assert_eq!(snap.state, AgentState::Idle);
         assert_eq!(snap.session_id.as_deref(), Some("session-A"));
 
+        tx.send(TransportMsg::Close(None)).expect("close inbound");
+        let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    }
+
+    /// A turn that ends in `StopFailure` (no Stop hook) must resolve the
+    /// oldest waiting prompt with an error and leave the next one pending.
+    #[tokio::test]
+    async fn stop_failure_resolves_oldest_pending_prompt() {
+        let agent_id = Uuid::new_v4();
+        let handle = AgentHandle::new(agent_id);
+        let env = |seq: i64, body: EnvelopeBody| {
+            serde_json::to_string(&Envelope {
+                v: PROTOCOL_VERSION,
+                seq,
+                body,
+            })
+            .expect("serialize")
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<TransportMsg>();
+        tx.send(TransportMsg::Text(env(
+            1,
+            EnvelopeBody::Hello(HelloUp {
+                agent_id,
+                protocol_v: PROTOCOL_VERSION,
+                claude_version: "test-1.0".into(),
+                session_id: None,
+                state: AgentState::Idle,
+                term_size: TermSize { cols: 80, rows: 24 },
+            }),
+        )))
+        .expect("preload hello");
+        let transport = MockWsTransport {
+            inbound: rx,
+            outbound: Arc::new(Mutex::new(Vec::new())),
+        };
+        let store: Arc<dyn SessionStore> = Arc::new(StubStore);
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Command>(8);
+        let join = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                run_inner(store, handle, agent_id, transport, cmd_rx, 120, 40).await;
+            }
+        });
+        let mut rxs = Vec::new();
+        for n in 0..2 {
+            let (otx, orx) = oneshot::channel();
+            cmd_tx
+                .send(Command::Prompt {
+                    id: Uuid::new_v4(),
+                    text: format!("p{n}"),
+                    by: "t".into(),
+                    wait: true,
+                    reply: Some(otx),
+                    by_connection_id: None,
+                })
+                .await
+                .expect("send prompt");
+            rxs.push(orx);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tx.send(TransportMsg::Text(env(
+            2,
+            EnvelopeBody::StopFailure {
+                error_type: "rate_limit".into(),
+                error_message: "limit reached".into(),
+            },
+        )))
+        .expect("send stop failure");
+        let mut second = rxs.pop().unwrap();
+        let first = rxs.pop().unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .expect("first outcome in time")
+            .expect("first outcome sent");
+        assert_eq!(out.error.as_deref(), Some("limit reached"));
+        assert!(
+            second.try_recv().is_err(),
+            "second prompt must stay pending"
+        );
         tx.send(TransportMsg::Close(None)).expect("close inbound");
         let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
     }

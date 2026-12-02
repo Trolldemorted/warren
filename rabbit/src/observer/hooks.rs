@@ -182,7 +182,20 @@ fn parse(kind: &str, payload: &serde_json::Value, handle: &ObserverHandle) -> Ob
         }
         "session_end" => ObserverEvent {
             kind: "session_end",
-            state: Some(State::Ended),
+            // `/clear` fires SessionEnd(reason "clear") then SessionStart; the
+            // process is alive and idle, so it must stay schedulable.
+            state: Some(
+                if payload
+                    .get("reason")
+                    .or_else(|| payload.get("payload").and_then(|p| p.get("reason")))
+                    .and_then(|v| v.as_str())
+                    == Some("clear")
+                {
+                    State::Idle
+                } else {
+                    State::Ended
+                },
+            ),
             session_id: payload
                 .get("session_id")
                 .and_then(|v| v.as_str())
@@ -240,7 +253,21 @@ fn parse(kind: &str, payload: &serde_json::Value, handle: &ObserverHandle) -> Ob
             // is progressing, so nudging is appropriate). No `Stop` hook will
             // ever arrive to move it on, so this state is sticky until the
             // nudge ladder gets claude going again.
-            state: Some(State::ApiBlocked),
+            //
+            // Exception: a fatal class (auth, billing, ...) will never clear
+            // by waiting, so the turn is over; report Idle rather than letting
+            // the nudge loop type `continue` forever.
+            state: Some({
+                let error_type = payload
+                    .get("error_type")
+                    .or_else(|| payload.get("payload").and_then(|p| p.get("error_type")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match rabbit_lib::wire::StopFailureClass::from_error_type(error_type) {
+                    rabbit_lib::wire::StopFailureClass::Fatal => State::Idle,
+                    rabbit_lib::wire::StopFailureClass::Retryable => State::ApiBlocked,
+                }
+            }),
             session_id: None,
             prompt_id: payload
                 .get("prompt_id")
@@ -379,6 +406,27 @@ mod tests {
         h.ingest("UserPromptSubmit", &json!({}));
         h.ingest("Notification", &json!({"message": "waiting"}));
         assert_eq!(h.latest_state(), State::Running);
+    }
+
+    #[test]
+    fn session_end_clear_is_idle() {
+        let h = ObserverHandle::new();
+        h.ingest(
+            "SessionEnd",
+            &json!({"session_id": "abc", "reason": "clear"}),
+        );
+        assert_eq!(h.latest_state(), State::Idle);
+    }
+
+    #[test]
+    fn stop_failure_fatal_is_idle() {
+        let h = ObserverHandle::new();
+        h.ingest("UserPromptSubmit", &json!({}));
+        h.ingest(
+            "StopFailure",
+            &json!({"error_type": "billing_error", "error_message": "card declined"}),
+        );
+        assert_eq!(h.latest_state(), State::Idle);
     }
 
     #[test]

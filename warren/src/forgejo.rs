@@ -2,12 +2,30 @@ use chrono::{DateTime, TimeZone, Utc};
 use forgejo_api::structs::{Issue, IssueListIssuesQuery, IssueListIssuesQueryState, StateType};
 use forgejo_api::{Auth, Forgejo};
 use std::borrow::Cow;
+use std::time::Duration;
 use url::Url;
 use uuid::Uuid;
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::models::ActionItem;
+
+/// Upper bound for one per-config round of Forgejo calls. A hung host would
+/// otherwise stall the whole page (or the scheduler gate) indefinitely.
+const FORGEJO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run one per-config fetch under [`FORGEJO_TIMEOUT`]; an elapsed timeout becomes
+/// the same `BadGateway` error a failed request produces, so callers report it
+/// as that config's error.
+async fn with_timeout<T>(fut: impl std::future::Future<Output = AppResult<T>>) -> AppResult<T> {
+    match tokio::time::timeout(FORGEJO_TIMEOUT, fut).await {
+        Ok(r) => r,
+        Err(_) => Err(AppError::BadGateway(format!(
+            "forgejo request timed out after {}s",
+            FORGEJO_TIMEOUT.as_secs()
+        ))),
+    }
+}
 
 fn client(base_url: &str, access_token: &str) -> AppResult<Forgejo> {
     let url = Url::parse(base_url)
@@ -440,7 +458,7 @@ pub async fn assigned_work_items_for_agent(
             );
             continue;
         }
-        match fetch_unblocked_assigned_for_config(cfg).await {
+        match with_timeout(fetch_unblocked_assigned_for_config(cfg)).await {
             Ok((mut iss, mut prs)) => {
                 issues.append(&mut iss);
                 pull_requests.append(&mut prs);
@@ -518,7 +536,12 @@ pub async fn unclaimed_work_items_for_agent(
             );
             continue;
         }
-        match fetch_unblocked_unassigned_for_config(cfg, additional_labels).await {
+        match with_timeout(fetch_unblocked_unassigned_for_config(
+            cfg,
+            additional_labels,
+        ))
+        .await
+        {
             Ok((mut iss, mut prs)) => {
                 issues.append(&mut iss);
                 pull_requests.append(&mut prs);
