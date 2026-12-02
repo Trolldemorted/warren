@@ -75,6 +75,13 @@ fn deps_have_open(deps: &[Issue]) -> bool {
         .any(|d| matches!(d.state, Some(StateType::Open)))
 }
 
+/// Only `http`/`https` URLs are safe to put in an `href`.
+fn is_web_url(s: &str) -> bool {
+    Url::parse(s)
+        .map(|u| matches!(u.scheme(), "http" | "https"))
+        .unwrap_or(false)
+}
+
 fn issue_to_item(config_id: Uuid, host: &str, owner: &str, repo: &str, issue: Issue) -> ActionItem {
     ActionItem {
         config_id,
@@ -83,10 +90,15 @@ fn issue_to_item(config_id: Uuid, host: &str, owner: &str, repo: &str, issue: Is
         repo: repo.to_string(),
         number: issue.number.unwrap_or(0),
         title: issue.title.unwrap_or_default(),
+        // Rendered as an `href` on the agents page. HTML escaping does not
+        // stop a `javascript:` (or `data:`) URL from a malicious Forgejo
+        // host, so only web links survive; anything else renders as an
+        // empty href.
         html_url: issue
             .html_url
             .as_ref()
             .map(|u| u.as_str().to_string())
+            .filter(|s| is_web_url(s))
             .unwrap_or_default(),
         updated_at: issue.updated_at.and_then(|t| {
             let nanos = t.nanosecond();
@@ -566,6 +578,17 @@ const PER_CONFIG_ERROR_MAX: usize = 240;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_web_urls_are_allowed_in_href() {
+        assert!(is_web_url("https://forgejo.example/o/r/issues/1"));
+        assert!(is_web_url("http://forgejo.example/o/r/pulls/2"));
+        assert!(!is_web_url("javascript:alert(1)"));
+        assert!(!is_web_url("JavaScript:alert(1)"));
+        assert!(!is_web_url("data:text/html,<script>alert(1)</script>"));
+        assert!(!is_web_url(""));
+        assert!(!is_web_url("/relative/path"));
+    }
 
     #[test]
     fn issue_list_url_strips_trailing_slash_and_appends_path() {

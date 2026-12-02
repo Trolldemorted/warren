@@ -110,7 +110,7 @@
   <button type="submit" class="btn btn-primary">Save</button>
   <a href="/admin/scheduled-prompts" class="btn btn-link">Cancel</a>
 </form>
-<script>
+<script nonce="{{ csp_nonce }}">
 (() => {
   const sync = () => {
     const checked = document.querySelector('input[name="scope"]:checked');

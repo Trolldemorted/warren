@@ -14,6 +14,8 @@ pub struct LoginTemplate {
 #[derive(Template)]
 #[template(path = "agents.html")]
 pub struct AgentsTemplate {
+    /// Per-response CSP nonce for the inline `<script>` (see `crate::csp`).
+    pub csp_nonce: String,
     pub title: Option<&'static str>,
     pub nav: Option<&'static str>,
     pub flash: Option<Flash>,
@@ -150,6 +152,8 @@ pub struct ChannelsTemplate {
 #[derive(Template)]
 #[template(path = "agent_claude.html")]
 pub struct AgentClaudeTemplate {
+    /// Per-response CSP nonce for the inline `<script>` (see `crate::csp`).
+    pub csp_nonce: String,
     pub nav: Option<&'static str>,
     pub flash: Option<Flash>,
     pub agent: crate::entity::agent::Model,
@@ -171,6 +175,8 @@ pub struct AgentClaudeTemplate {
 /// `AgentClaudeTemplate` — same xterm.js pane, different WS endpoint
 /// and a smaller UI (no action buttons, just the live terminal).
 pub struct AgentShellTemplate {
+    /// Per-response CSP nonce for the inline `<script>` (see `crate::csp`).
+    pub csp_nonce: String,
     pub nav: Option<&'static str>,
     pub flash: Option<Flash>,
     pub agent: crate::entity::agent::Model,
@@ -264,6 +270,8 @@ pub struct AgentOption {
 #[derive(Template)]
 #[template(path = "scheduled_prompt_new.html")]
 pub struct ScheduledPromptNewTemplate {
+    /// Per-response CSP nonce for the inline `<script>` (see `crate::csp`).
+    pub csp_nonce: String,
     pub title: Option<&'static str>,
     pub nav: Option<&'static str>,
     pub flash: Option<Flash>,

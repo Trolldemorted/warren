@@ -599,7 +599,7 @@ main.container-fluid > .alert { flex: 0 0 auto; }
   </aside>
 </div>
 <script src="/static/vendor/xterm/xterm.js"></script>
-<script>
+<script nonce="{{ csp_nonce }}">
 const agentId = "{{ agent.id }}";
 const grid = document.getElementById('claude-grid');
 const stateBadge = document.getElementById('state-badge');
@@ -1349,23 +1349,33 @@ function applyMeta(env) {
         ctxWindow.textContent =
           env.ctx_window_tokens.toLocaleString() + ' tokens';
       }
+      // Envelope fields come from the rabbit (agent bearer token), so
+      // they are untrusted: build DOM nodes and assign `textContent`,
+      // never `innerHTML`, or an agent can run script in the admin's
+      // session.
       if (env.context_pct_est != null) {
-        ctxPctEst.innerHTML =
-          env.context_pct_est.toFixed(1) + '%' +
-          ' <span class="text-muted">(est.)</span>';
+        const est = document.createElement('span');
+        est.className = 'text-muted';
+        est.textContent = '(est.)';
+        ctxPctEst.replaceChildren(
+          Number(env.context_pct_est).toFixed(1) + '% ',
+          est,
+        );
       }
       if (env.ctx_categories && typeof env.ctx_categories === 'object') {
-        ctxCategories.innerHTML = Object.entries(env.ctx_categories)
-          .map(([k, v]) => {
+        ctxCategories.replaceChildren(
+          ...Object.entries(env.ctx_categories).map(([k, v]) => {
             const display = typeof v === 'number'
               ? v.toLocaleString()
               : String(v);
-            return '<div>' + k + ': ' + display + '</div>';
-          })
-          .join('');
+            const row = document.createElement('div');
+            row.textContent = k + ': ' + display;
+            return row;
+          }),
+        );
       } else if (!env.ctx_used_tokens) {
         // No categories AND no used tokens yet → blank slate.
-        ctxCategories.innerHTML = '';
+        ctxCategories.replaceChildren();
       }
       if (env.ctx_scrape_incomplete) {
         const anyPopulated = env.ctx_used_tokens != null

@@ -151,7 +151,7 @@
 </div>
 {% endfor %}
 {% endif %}
-<script>
+<script nonce="{{ csp_nonce }}">
 (() => {
   const cb = document.getElementById('auto-reload');
   const params = new URLSearchParams(location.search);

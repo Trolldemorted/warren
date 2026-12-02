@@ -402,6 +402,7 @@ struct AgentsPageQuery {
 async fn agents_page(
     State(state): State<AppState>,
     headers: HeaderMap,
+    axum::Extension(csp): axum::Extension<crate::csp::CspNonce>,
     Query(q): Query<AgentsPageQuery>,
 ) -> Response {
     if let Some(resp) = admin_gate(require_admin(&state, &headers).await) {
@@ -535,6 +536,7 @@ async fn agents_page(
                 });
             }
             let t = AgentsTemplate {
+                csp_nonce: csp.0,
                 title: Some("Agents"),
                 nav: Some("agents"),
                 flash: None,
@@ -1370,6 +1372,7 @@ async fn channel_delete(
 async fn agent_claude_page(
     State(state): State<AppState>,
     headers: HeaderMap,
+    axum::Extension(csp): axum::Extension<crate::csp::CspNonce>,
     axum::extract::Path(id): axum::extract::Path<Uuid>,
 ) -> Response {
     if let Some(resp) = admin_gate(require_admin(&state, &headers).await) {
@@ -1380,6 +1383,7 @@ async fn agent_claude_page(
             let connected = state.live.registry.contains_key(&id);
             let initial_state = state.live.registry.get(&id).map(|h| h.snapshot().state);
             render(AgentClaudeTemplate {
+                csp_nonce: csp.0,
                 nav: Some("agents"),
                 flash: None,
                 agent,
@@ -1397,6 +1401,7 @@ async fn agent_claude_page(
 async fn agent_shell_page(
     State(state): State<AppState>,
     headers: HeaderMap,
+    axum::Extension(csp): axum::Extension<crate::csp::CspNonce>,
     axum::extract::Path(id): axum::extract::Path<Uuid>,
 ) -> Response {
     if let Some(resp) = admin_gate(require_admin(&state, &headers).await) {
@@ -1406,6 +1411,7 @@ async fn agent_shell_page(
         Ok(Some(agent)) => {
             let connected = state.live.registry.contains_key(&id);
             render(AgentShellTemplate {
+                csp_nonce: csp.0,
                 nav: Some("agents"),
                 flash: None,
                 agent,
@@ -1793,7 +1799,11 @@ async fn scheduled_prompts_page(State(state): State<AppState>, headers: HeaderMa
     })
 }
 
-async fn scheduled_prompt_new_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn scheduled_prompt_new_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::Extension(csp): axum::Extension<crate::csp::CspNonce>,
+) -> Response {
     if let Some(resp) = admin_gate(require_admin(&state, &headers).await) {
         return resp;
     }
@@ -1802,6 +1812,7 @@ async fn scheduled_prompt_new_page(State(state): State<AppState>, headers: Heade
         Err(e) => return err_page(e),
     };
     render(ScheduledPromptNewTemplate {
+        csp_nonce: csp.0,
         title: Some("New schedule"),
         nav: Some("scheduled_prompts"),
         flash: None,

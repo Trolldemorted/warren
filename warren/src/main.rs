@@ -1,5 +1,6 @@
 mod auth;
 mod config;
+mod csp;
 mod db;
 mod db_ops;
 mod entity;
@@ -344,7 +345,7 @@ fn build_router(state: AppState) -> Router {
         ));
 
     Router::new()
-        .merge(routes::ui::router())
+        .merge(routes::ui::router().layer(axum::middleware::from_fn(csp::middleware)))
         .merge(routes::api::router())
         .merge(routes::openapi::router())
         .merge(routes::docs::router(state.clone()))
